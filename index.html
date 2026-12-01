@@ -1,182 +1,277 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>GitHub VDF Time-Travel Verifier</title>
-  <style>
-    body { font-family: system-ui, sans-serif; max-width: 780px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
-    label { display: block; font-weight: 600; margin-top: 1rem; }
-    input, textarea { width: 100%; font-family: monospace; padding: 0.5rem; box-sizing: border-box; }
-    .row { display: flex; gap: 0.75rem; margin-top: 1.2rem; flex-wrap: wrap; }
-    button { padding: 0.65rem 1.2rem; font-weight: 600; cursor: pointer; }
-    #status { margin-top: 1rem; padding: 0.85rem; font-weight: 600; border-radius: 6px; }
-    .ok { background: #dcfce7; color: #166534; }
-    .err { background: #fee2e2; color: #991b1b; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VDF Clock — Time Traveller's Cryptographic Kit</title>
+<style>
+  :root { --bg: #000; --fg: #fff; --muted: #888; --border: #262626; --card: #0a0a0a; --ok: #4ade80; --err: #f87171; }
+  * { box-sizing: border-box; }
+  body { background: var(--bg); color: var(--fg); font: 14px/1.55 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; margin: 0; padding: 20px 16px 48px; }
+  .wrap { max-width: 880px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 4px; letter-spacing: -0.02em; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin: 28px 0 10px; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 20px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .stat { background: var(--card); border: 1px solid var(--border); padding: 12px; }
+  .stat .k { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  .stat .v { font-size: 16px; font-weight: 700; margin-top: 4px; word-break: break-all; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+  button, a.btn { background: #111; color: var(--fg); border: 1px solid #3a3a3a; padding: 8px 12px; font: inherit; font-size: 12px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 6px; }
+  button:hover, a.btn:hover { background: #fff; color: #000; border-color: #fff; }
+  button.primary { background: #fff; color: #000; border-color: #fff; font-weight: 700; }
+  button.primary:hover { background: #d4d4d4; }
+  .status { border: 1px solid var(--border); background: var(--card); padding: 12px; margin-top: 10px; font-size: 12px; white-space: pre-wrap; }
+  .ok { color: var(--ok); }
+  .err { color: var(--err); }
+  .item { background: var(--card); border: 1px solid var(--border); padding: 10px 12px; margin-bottom: 10px; }
+  .item-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+  .item-title { font-size: 12px; font-weight: 700; }
+  .item-desc { font-size: 11px; color: var(--muted); }
+  pre.val { margin: 0; padding: 8px; background: #000; border: 1px solid #1a1a1a; font-size: 11px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; max-height: 110px; }
+</style>
 </head>
 <body>
-  <h1>Wesolowski VDF Verifier</h1>
-  <p>Verifies sequential squaring proofs against this repository's 2048-bit <code>genesis.json</code>.</p>
+<div class="wrap">
+  <h1>WESOLOWSKI RSA-2048 VDF CLOCK</h1>
+  <div class="sub">Autonomous Proof-of-Sequential-Work Beacon &middot; Time Traveller's Carry-Out Kit</div>
 
-  <label>Window Steps (T_window)</label>
-  <input id="T" type="text" placeholder="e.g. 27000000000" />
-
-  <label>Window Start State (x_start, 512 hex chars)</label>
-  <textarea id="x" rows="3"></textarea>
-
-  <label>Claimed Output State (y, 512 hex chars)</label>
-  <textarea id="y" rows="3"></textarea>
-
-  <label>Wesolowski Proof (pi, 512 hex chars)</label>
-  <textarea id="pi" rows="3"></textarea>
-
-  <div class="row">
-    <button id="verifyBtn">Verify Proof Above</button>
-    <button id="verifyChainBtn">Verify Full Chain From Day 0 (epoch.bin)</button>
+  <div class="grid">
+    <div class="stat"><div class="k">Total Sequential Steps (T)</div><div class="v" id="st-total">Loading...</div></div>
+    <div class="stat"><div class="k">Latest Window (T_window)</div><div class="v" id="st-win">—</div></div>
+    <div class="stat"><div class="k">Epochs Recorded</div><div class="v" id="st-epochs">—</div></div>
+    <div class="stat"><div class="k">Latest Window Status</div><div class="v" id="st-ver">Pending</div></div>
   </div>
-  <div id="status">Loading genesis.json and state.json...</div>
 
-  <script>
-    let genesis = null;
+  <div class="bar">
+    <button class="primary" onclick="verifyLatest()">Verify Latest Window</button>
+    <button onclick="verifyFullChain()">Verify Entire Chain from Day 0 (epoch.bin)</button>
+    <button id="btn-copy-all" onclick="copyText(fullBundleJson(), this)">Copy Full JSON Bundle</button>
+    <button id="btn-copy-py" onclick="copyText(pythonVerifierCmd(), this)">Copy Python One-Liner</button>
+  </div>
+  <div class="status" id="log">Fetching genesis.json and state.json...</div>
 
-    function modPow(base, exp, mod) {
-      let res = 1n;
-      base %= mod;
-      while (exp > 0n) {
-        if (exp & 1n) res = (res * base) % mod;
-        base = (base * base) % mod;
-        exp >>= 1n;
-      }
-      return res;
+  <h2>Time Traveller's Carry-Out Artifacts (1-Click Copy)</h2>
+  <div class="item">
+    <div class="item-head">
+      <div><div class="item-title">1. RSA-UFO 2048-Bit Modulus (N)</div><div class="item-desc">Group parameter derived deterministically from genesis seed</div></div>
+      <button onclick="copyText(G.N, this)">Copy N</button>
+    </div>
+    <pre class="val" id="val-n">—</pre>
+  </div>
+
+  <div class="item">
+    <div class="item-head">
+      <div><div class="item-title">2. Genesis Base State (x0) &amp; Seed</div><div class="item-desc" id="val-seed">Seed: —</div></div>
+      <button onclick="copyText(G.x0, this)">Copy x0</button>
+    </div>
+    <pre class="val" id="val-x0">—</pre>
+  </div>
+
+  <div class="item">
+    <div class="item-head">
+      <div><div class="item-title">3. Current VDF Output (y = x0^(2^T_total) mod N)</div><div class="item-desc">Unforgeable sequential beacon output after T_total squarings</div></div>
+      <button onclick="copyText(S.y, this)">Copy y</button>
+    </div>
+    <pre class="val" id="val-y">—</pre>
+  </div>
+
+  <div class="item">
+    <div class="item-head">
+      <div><div class="item-title">4. Window Start State (x_start)</div><div class="item-desc">Input state at start of latest proving window</div></div>
+      <button onclick="copyText(S.x_start, this)">Copy x_start</button>
+    </div>
+    <pre class="val" id="val-xs">—</pre>
+  </div>
+
+  <div class="item">
+    <div class="item-head">
+      <div><div class="item-title">5. Wesolowski Proof (&pi;)</div><div class="item-desc">Succinct 2048-bit certificate proving T_window sequential squarings</div></div>
+      <button onclick="copyText(S.pi, this)">Copy &pi;</button>
+    </div>
+    <pre class="val" id="val-pi">—</pre>
+  </div>
+
+  <div class="item">
+    <div class="item-head">
+      <div><div class="item-title">6. Standalone Terminal Verifier Command (Python 3)</div><div class="item-desc">Zero-dependency independent check — paste into any Python 3 shell</div></div>
+      <button onclick="copyText(pythonVerifierCmd(), this)">Copy Command</button>
+    </div>
+    <pre class="val" id="val-py">—</pre>
+  </div>
+
+  <h2>Raw Files &amp; Offline Backup</h2>
+  <div class="bar">
+    <a class="btn" href="genesis.json" download>Download genesis.json</a>
+    <a class="btn" href="state.json" download>Download state.json</a>
+    <a class="btn" href="epoch.bin" download>Download epoch.bin</a>
+    <a class="btn" href="index.html" download="vdf-offline-verifier.html">Save Offline Verifier</a>
+  </div>
+</div>
+
+<script>
+let G = { algorithm: "", seed: "", N: "", x0: "" };
+let S = { T_total: 0, T_window: 0, x_start: "", y: "", pi: "" };
+
+function copyText(text, btn) {
+  if (!text) return;
+  navigator.clipboard.writeText(text).then(() => {
+    const orig = btn.textContent;
+    btn.textContent = "Copied!";
+    setTimeout(() => { btn.textContent = orig; }, 1400);
+  });
+}
+
+function fullBundleJson() {
+  return JSON.stringify({ genesis: G, state: S }, null, 2);
+}
+
+function pythonVerifierCmd() {
+  if (!G.N || !S.y) return "";
+  return `python3 -c 'import hashlib; N=int("${G.N}",16); x=int("${S.x_start}",16); y=int("${S.y}",16); pi=int("${S.pi}",16); T=${S.T_window}; d=hashlib.sha256(f"wesolowski-l:${G.N}:${S.x_start}:${S.y}:{T}".encode()).digest(); l=int.from_bytes(d,"big")|(1<<255)|1; l+=next(k for k in range(0,100000,2) if pow(2,l+k-1,l+k)==1); r=pow(2,T,l); print("VALID" if (pow(pi,l,N)*pow(x,r,N))%N==y else "INVALID")'`;
+}
+
+function modPow(base, exp, mod) {
+  let res = 1n;
+  base %= mod;
+  while (exp > 0n) {
+    if (exp & 1n) res = (res * base) % mod;
+    base = (base * base) % mod;
+    exp >>= 1n;
+  }
+  return res;
+}
+
+const SMALL_PRIMES = [3n,5n,7n,11n,13n,17n,19n,23n,29n,31n,37n,41n,43n,47n,53n,59n,61n,67n,71n,73n,79n,83n,89n,97n];
+const MR_BASES = [2n,3n,5n,7n,11n,13n,17n,19n,23n,29n,31n,37n,41n,43n,47n,53n];
+
+function isPrime256(n) {
+  if (n < 2n || (n & 1n) === 0n) return n === 2n;
+  for (const p of SMALL_PRIMES) {
+    if (n === p) return true;
+    if (n % p === 0n) return false;
+  }
+  let d = n - 1n, s = 0n;
+  while ((d & 1n) === 0n) { d >>= 1n; s++; }
+  for (const a of MR_BASES) {
+    let x = modPow(a, d, n);
+    if (x === 1n || x === n - 1n) continue;
+    let witness = true;
+    for (let r = 1n; r < s; r++) {
+      x = (x * x) % n;
+      if (x === n - 1n) { witness = false; break; }
     }
+    if (witness) return false;
+  }
+  return true;
+}
 
-    function isProbablePrime(n) {
-      if (n < 2n || (n & 1n) === 0n) return n === 2n;
-      let d = n - 1n, s = 0n;
-      while ((d & 1n) === 0n) { d >>= 1n; s++; }
-      for (const a of [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n]) {
-        if (a >= n) break;
-        let x = modPow(a, d, n);
-        if (x === 1n || x === n - 1n) continue;
-        let composite = true;
-        for (let r = 1n; r < s; r++) {
-          x = (x * x) % n;
-          if (x === n - 1n) { composite = false; break; }
-        }
-        if (composite) return false;
-      }
-      return true;
+async function deriveChallengePrime(sN, sx, sy, T) {
+  const msg = new TextEncoder().encode(`wesolowski-l:${sN}:${sx}:${sy}:${T}`);
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", msg));
+  let l = 0n;
+  for (const b of hash) l = (l << 8n) | BigInt(b);
+  l |= (1n << 255n) | 1n;
+  while (!isPrime256(l)) l += 2n;
+  return l;
+}
+
+async function verifyTuple(sN, sx, sy, spi, T) {
+  const N = BigInt("0x" + sN);
+  const x = BigInt("0x" + sx);
+  const y = BigInt("0x" + sy);
+  const pi = BigInt("0x" + spi);
+  const l = await deriveChallengePrime(sN, sx, sy, T);
+  const r = modPow(2n, BigInt(T), l);
+  const lhs = (modPow(pi, l, N) * modPow(x, r, N)) % N;
+  return lhs === y;
+}
+
+function bytesToHex512(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, "0");
+  return out;
+}
+
+async function verifyLatest() {
+  const log = document.getElementById("log");
+  const ver = document.getElementById("st-ver");
+  if (!S.T_window || S.T_window === 0) {
+    log.innerHTML = '<span class="ok">Genesis state (T_total = 0). First 6-hour epoch is currently computing on GitHub Actions.</span>';
+    ver.textContent = "GENESIS (T=0)";
+    return;
+  }
+  const t0 = performance.now();
+  const ok = await verifyTuple(G.N, S.x_start, S.y, S.pi, S.T_window);
+  const ms = (performance.now() - t0).toFixed(2);
+  ver.innerHTML = ok ? `<span class="ok">VALID (${ms} ms)</span>` : `<span class="err">INVALID</span>`;
+  log.innerHTML = ok
+    ? `<span class="ok">VALID</span> — Verified T_window = ${Number(S.T_window).toLocaleString()} sequential squarings in ${ms} ms.`
+    : `<span class="err">INVALID</span> — Proof verification failed for latest window.`;
+}
+
+async function verifyFullChain() {
+  const log = document.getElementById("log");
+  log.textContent = "Downloading and verifying all epochs in epoch.bin from Day 0...";
+  const res = await fetch("epoch.bin?t=" + Date.now());
+  const buf = new Uint8Array(await res.arrayBuffer());
+  const recSize = 520;
+  const count = Math.floor(buf.length / recSize);
+  if (count === 0) {
+    log.textContent = "epoch.bin has 0 completed epochs yet (first 6-hour window is in progress).";
+    return;
+  }
+  const t0 = performance.now();
+  const dv = new DataView(buf.buffer);
+  let prevT = 0n;
+  let prevY = G.x0;
+  for (let i = 0; i < count; i++) {
+    const off = i * recSize;
+    const tTotal = dv.getBigUint64(off, true);
+    const tWin = tTotal - prevT;
+    const yHex = bytesToHex512(buf.subarray(off + 8, off + 264));
+    const piHex = bytesToHex512(buf.subarray(off + 264, off + 520));
+    const ok = await verifyTuple(G.N, prevY, yHex, piHex, tWin);
+    if (!ok) {
+      log.innerHTML = `<span class="err">CHAIN BROKEN at epoch #${i + 1} (T_total=${tTotal})</span>`;
+      return;
     }
+    prevT = tTotal;
+    prevY = yHex;
+  }
+  const ms = (performance.now() - t0).toFixed(1);
+  log.innerHTML = `<span class="ok">FULL CHAIN VALID</span> — Verified all ${count} epoch(s) (${prevT.toLocaleString()} total sequential steps from x0) in ${ms} ms.`;
+}
 
-    async function deriveChallengePrime(Nhex, xHex, yHex, Tstr) {
-      const msg = new TextEncoder().encode(`wesolowski-l:${Nhex}:${xHex}:${yHex}:${Tstr}`);
-      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", msg));
-      let l = 0n;
-      for (const b of hash) l = (l << 8n) | BigInt(b);
-      l |= (1n << 255n) | 1n;
-      while (!isProbablePrime(l)) l += 2n;
-      return l;
-    }
+async function init() {
+  try {
+    const [gRes, sRes, eRes] = await Promise.all([
+      fetch("genesis.json?t=" + Date.now()),
+      fetch("state.json?t=" + Date.now()),
+      fetch("epoch.bin?t=" + Date.now())
+    ]);
+    G = await gRes.json();
+    S = await sRes.json();
+    const eBuf = await eRes.arrayBuffer();
+    const epochs = Math.floor(eBuf.byteLength / 520);
 
-    async function verifyBlock(N, Nhex, T, xHex, yHex, piHex) {
-      const x = BigInt("0x" + xHex);
-      const y = BigInt("0x" + yHex);
-      const pi = BigInt("0x" + piHex);
-      const l = await deriveChallengePrime(Nhex, xHex, yHex, T.toString());
-      const r = modPow(2n, T, l);
-      const lhs = (modPow(pi, l, N) * modPow(x, r, N)) % N;
-      return lhs === y;
-    }
+    document.getElementById("st-total").textContent = Number(S.T_total).toLocaleString();
+    document.getElementById("st-win").textContent = Number(S.T_window).toLocaleString();
+    document.getElementById("st-epochs").textContent = epochs.toLocaleString();
+    document.getElementById("val-n").textContent = G.N;
+    document.getElementById("val-seed").textContent = `Seed: ${G.seed} (${G.algorithm})`;
+    document.getElementById("val-x0").textContent = G.x0;
+    document.getElementById("val-y").textContent = S.y;
+    document.getElementById("val-xs").textContent = S.x_start;
+    document.getElementById("val-pi").textContent = S.pi;
+    document.getElementById("val-py").textContent = pythonVerifierCmd();
 
-    function bytesToHex(bytes) {
-      let s = "";
-      for (let i = 0; i < bytes.length; i++) s += bytes[i].toString(16).padStart(2, "0");
-      return s;
-    }
-
-    async function verifySingle() {
-      const status = document.getElementById("status");
-      try {
-        if (!genesis) genesis = await (await fetch("./genesis.json", { cache: "no-store" })).json();
-        const t0 = performance.now();
-        const Nhex = genesis.N.trim().toLowerCase().padStart(512, "0");
-        const xHex = document.getElementById("x").value.trim().toLowerCase().padStart(512, "0");
-        const yHex = document.getElementById("y").value.trim().toLowerCase().padStart(512, "0");
-        const piHex = document.getElementById("pi").value.trim().toLowerCase().padStart(512, "0");
-        const T = BigInt(document.getElementById("T").value.trim());
-
-        const ok = await verifyBlock(BigInt("0x" + Nhex), Nhex, T, xHex, yHex, piHex);
-        const ms = (performance.now() - t0).toFixed(2);
-        status.className = ok ? "ok" : "err";
-        status.textContent = ok
-          ? `VALID PROOF — Verified ${T.toLocaleString()} sequential squarings in ${ms} ms.`
-          : `INVALID PROOF — Verification failed (${ms} ms).`;
-      } catch (e) {
-        status.className = "err";
-        status.textContent = "Error: " + e.message;
-      }
-    }
-
-    async function verifyFullChain() {
-      const status = document.getElementById("status");
-      try {
-        if (!genesis) genesis = await (await fetch("./genesis.json", { cache: "no-store" })).json();
-        const buf = await (await fetch("./epoch.bin", { cache: "no-store" })).arrayBuffer();
-        const recSize = 520;
-        const count = Math.floor(buf.byteLength / recSize);
-        if (count === 0) {
-          status.className = "ok";
-          status.textContent = "No epochs recorded in epoch.bin yet (T = 0).";
-          return;
-        }
-        const t0 = performance.now();
-        const Nhex = genesis.N.trim().toLowerCase().padStart(512, "0");
-        const N = BigInt("0x" + Nhex);
-        const view = new DataView(buf);
-        let prevT = 0n;
-        let prevY = genesis.x0.trim().toLowerCase().padStart(512, "0");
-
-        for (let i = 0; i < count; i++) {
-          const off = i * recSize;
-          const totalT = view.getBigUint64(off, true);
-          const winT = totalT - prevT;
-          const yHex = bytesToHex(new Uint8Array(buf, off + 8, 256));
-          const piHex = bytesToHex(new Uint8Array(buf, off + 264, 256));
-          if (!(await verifyBlock(N, Nhex, winT, prevY, yHex, piHex))) {
-            status.className = "err";
-            status.textContent = `CHAIN BROKEN at epoch #${i + 1} (T=${totalT}).`;
-            return;
-          }
-          prevT = totalT;
-          prevY = yHex;
-        }
-        const ms = (performance.now() - t0).toFixed(2);
-        status.className = "ok";
-        status.textContent = `FULL CHAIN VALID — Verified ${count} epochs (${prevT.toLocaleString()} total steps from Day 0) in ${ms} ms.`;
-      } catch (e) {
-        status.className = "err";
-        status.textContent = "Error: " + e.message;
-      }
-    }
-
-    (async () => {
-      try {
-        genesis = await (await fetch("./genesis.json", { cache: "no-store" })).json();
-        const s = await (await fetch("./state.json", { cache: "no-store" })).json();
-        document.getElementById("T").value = s.T_window;
-        document.getElementById("x").value = s.x_start;
-        document.getElementById("y").value = s.y;
-        document.getElementById("pi").value = s.pi;
-        if (BigInt(s.T_window) > 0n) await verifySingle();
-        else document.getElementById("status").textContent = "Genesis loaded (T = 0). Trigger workflow to begin.";
-      } catch (e) {
-        document.getElementById("status").textContent = "Ready — paste future proof values above.";
-      }
-    })();
-
-    document.getElementById("verifyBtn").addEventListener("click", verifySingle);
-    document.getElementById("verifyChainBtn").addEventListener("click", verifyFullChain);
-  </script>
+    await verifyLatest();
+  } catch (e) {
+    document.getElementById("log").textContent = "Waiting for genesis.json / state.json to be committed by the first VDF run...";
+  }
+}
+init();
+</script>
 </body>
 </html>

@@ -1,4 +1,4 @@
-name: All Free GitHub Runners + IFMA Ultra Benchmark
+name: ZMM IFMA Micro-Opt Benchmark (Summary Output)
 
 on:
   workflow_dispatch:
@@ -9,66 +9,32 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: ubuntu-26.04-a
+          - name: ubuntu-26.04-slot1
             runner: ubuntu-26.04
-          - name: ubuntu-26.04-b
+          - name: ubuntu-26.04-slot2
             runner: ubuntu-26.04
-          - name: ubuntu-24.04
+          - name: ubuntu-26.04-slot3
+            runner: ubuntu-26.04
+          - name: ubuntu-24.04-slot1
             runner: ubuntu-24.04
-          - name: ubuntu-26.04-arm
-            runner: ubuntu-26.04-arm
-          - name: ubuntu-24.04-arm
-            runner: ubuntu-24.04-arm
-          - name: macos-26-m1
-            runner: macos-26
-          - name: macos-26-intel
-            runner: macos-26-intel
-          - name: macos-15-intel
-            runner: macos-15-intel
-          - name: windows-2025-x64
-            runner: windows-2025
-          - name: windows-11-arm
-            runner: windows-11-arm
+          - name: ubuntu-24.04-slot2
+            runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Install build deps (Linux)
-        if: runner.os == 'Linux'
+      - name: Install build deps
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libssl-dev zlib1g-dev libzstd-dev
           sudo apt-get install -y -qq libjitterentropy-dev || true
 
-      - name: Ensure OpenSSL 3 (macOS)
-        if: runner.os == 'macOS'
+      - name: Write ZMM micro-opt benchmark
         run: |
-          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
-
-      - name: Setup MSYS2 (Windows x64)
-        if: runner.os == 'Windows' && runner.arch == 'X64'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: false
-          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-openssl
-
-      - name: Setup MSYS2 (Windows ARM64)
-        if: runner.os == 'Windows' && runner.arch == 'ARM64'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: CLANGARM64
-          update: false
-          install: mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-openssl
-
-      - name: Write ultra benchmark source
-        shell: bash
-        run: |
-          cat << 'CEOF' > bench_ultra.c
-          #if defined(__linux__)
+          cat << 'CEOF' > bench_zmm.c
           #define _GNU_SOURCE
-          #include <sched.h>
-          #endif
+          #include <immintrin.h>
           #include <openssl/bn.h>
           #include <pthread.h>
+          #include <sched.h>
           #include <stdatomic.h>
           #include <stdint.h>
           #include <stdio.h>
@@ -76,10 +42,6 @@ jobs:
           #include <string.h>
           #include <time.h>
           #include <unistd.h>
-
-          #if defined(__x86_64__)
-          #include <immintrin.h>
-          #endif
 
           #ifdef USE_DIRECT_ASM
           extern int bn_mul_mont(BN_ULONG *rp, const BN_ULONG *ap, const BN_ULONG *bp,
@@ -118,55 +80,9 @@ jobs:
               return ~inv + 1;
           }
 
-          #if defined(__x86_64__)
-          /* --- IFMA Kernel 1: Baseline 5-ZMM CIOS (Run #8 ref) --- */
+          /* Kernel A: Run #9 Winner (Pure-ZMM CIOS) */
           __attribute__((target("avx512f,avx512ifma,avx512vl")))
-          static void x86_ifma_cios_v1(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
-              __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
-              __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
-              __m512i n4 = _mm512_load_si512(N + 32), zero = _mm512_setzero_si512();
-              for (uint64_t s = 0; s < steps; s++) {
-                  __m512i a0 = _mm512_load_si512(a + 0), a1 = _mm512_load_si512(a + 8);
-                  __m512i a2 = _mm512_load_si512(a + 16), a3 = _mm512_load_si512(a + 24);
-                  __m512i a4 = _mm512_load_si512(a + 32);
-                  __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
-                  uint64_t a_low = a[0];
-                  for (int i = 0; i < LIMBS52; i++) {
-                      uint64_t ai = a[i];
-                      uint64_t t_low = (uint64_t)_mm_cvtsi128_si64(_mm512_castsi512_si128(t0));
-                      uint64_t m = ((t_low + ai * a_low) * inv52) & MASK52;
-                      __m512i vai = _mm512_set1_epi64((long long)ai);
-                      __m512i vm = _mm512_set1_epi64((long long)m);
-                      t0 = _mm512_madd52lo_epu64(t0, vai, a0); t1 = _mm512_madd52lo_epu64(t1, vai, a1);
-                      t2 = _mm512_madd52lo_epu64(t2, vai, a2); t3 = _mm512_madd52lo_epu64(t3, vai, a3);
-                      t4 = _mm512_madd52lo_epu64(t4, vai, a4);
-                      t0 = _mm512_madd52lo_epu64(t0, vm, n0);  t1 = _mm512_madd52lo_epu64(t1, vm, n1);
-                      t2 = _mm512_madd52lo_epu64(t2, vm, n2);  t3 = _mm512_madd52lo_epu64(t3, vm, n3);
-                      t4 = _mm512_madd52lo_epu64(t4, vm, n4);
-                      uint64_t carry = (uint64_t)_mm_cvtsi128_si64(_mm512_castsi512_si128(t0)) >> 52;
-                      t0 = _mm512_alignr_epi64(t1, t0, 1); t1 = _mm512_alignr_epi64(t2, t1, 1);
-                      t2 = _mm512_alignr_epi64(t3, t2, 1); t3 = _mm512_alignr_epi64(t4, t3, 1);
-                      t4 = _mm512_alignr_epi64(zero, t4, 1);
-                      t0 = _mm512_add_epi64(t0, _mm512_zextsi128_si512(_mm_cvtsi64_si128((long long)carry)));
-                      t0 = _mm512_madd52hi_epu64(t0, vai, a0); t1 = _mm512_madd52hi_epu64(t1, vai, a1);
-                      t2 = _mm512_madd52hi_epu64(t2, vai, a2); t3 = _mm512_madd52hi_epu64(t3, vai, a3);
-                      t4 = _mm512_madd52hi_epu64(t4, vai, a4);
-                      t0 = _mm512_madd52hi_epu64(t0, vm, n0);  t1 = _mm512_madd52hi_epu64(t1, vm, n1);
-                      t2 = _mm512_madd52hi_epu64(t2, vm, n2);  t3 = _mm512_madd52hi_epu64(t3, vm, n3);
-                      t4 = _mm512_madd52hi_epu64(t4, vm, n4);
-                  }
-                  uint64_t tmp[40] __attribute__((aligned(64)));
-                  _mm512_store_si512(tmp + 0, t0); _mm512_store_si512(tmp + 8, t1);
-                  _mm512_store_si512(tmp + 16, t2); _mm512_store_si512(tmp + 24, t3);
-                  _mm512_store_si512(tmp + 32, t4);
-                  uint64_t c = 0;
-                  for (int j = 0; j < LIMBS52; j++) { uint64_t v = tmp[j] + c; a[j] = v & MASK52; c = v >> 52; }
-              }
-          }
-
-          /* --- IFMA Kernel 2: Pure-ZMM CIOS (zero GPR roundtrips) --- */
-          __attribute__((target("avx512f,avx512ifma,avx512vl")))
-          static void x86_ifma_cios_zmm(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
+          static void ifma_cios_zmm_v1(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
               __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
               __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
               __m512i n4 = _mm512_load_si512(N + 32);
@@ -221,214 +137,131 @@ jobs:
               }
           }
 
-          /* --- IFMA Kernel 3: Dedicated Squaring Symmetry + 8-Limb Block-REDC --- */
+          /* Kernel B: 2x Software-Pipelined + Vectorized Carry-Normalized Register-Pinned ZMM CIOS */
           __attribute__((target("avx512f,avx512ifma,avx512vl")))
-          static void x86_ifma_block8_sos(uint64_t a[48], const uint64_t N[48], const uint64_t Ninv8[8], uint64_t steps) {
+          static void ifma_cios_zmm_u2_reg(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
               __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
               __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
               __m512i n4 = _mm512_load_si512(N + 32);
-              __m512i vninv = _mm512_load_si512(Ninv8);
+              __m512i a0 = _mm512_load_si512(a + 0), a1 = _mm512_load_si512(a + 8);
+              __m512i a2 = _mm512_load_si512(a + 16), a3 = _mm512_load_si512(a + 24);
+              __m512i a4 = _mm512_load_si512(a + 32);
+              __m512i vinv = _mm512_set1_epi64((long long)inv52);
+              __m512i vmask52 = _mm512_set1_epi64((long long)MASK52);
+              __m512i vnot52 = _mm512_set1_epi64((long long)~MASK52);
               __m512i zero = _mm512_setzero_si512();
-              const __m512i idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
-              const __m512i idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
-              static const __mmask8 diag_m0[7] = { 0xFE, 0xF8, 0xE0, 0x80, 0x00, 0x00, 0x00 };
-              static const __mmask8 diag_m1[7] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFE, 0xF8, 0xE0 };
 
               for (uint64_t s = 0; s < steps; s++) {
-                  __m512i av[5];
-                  av[0] = _mm512_load_si512(a + 0); av[1] = _mm512_load_si512(a + 8);
-                  av[2] = _mm512_load_si512(a + 16); av[3] = _mm512_load_si512(a + 24);
-                  av[4] = _mm512_load_si512(a + 32);
+                  __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
+                  for (int i = 0; i < LIMBS52; i += 2) {
+                      __m512i vai0 = _mm512_set1_epi64((long long)a[i]);
+                      __m512i vai1 = _mm512_set1_epi64((long long)a[i + 1]);
 
-                  __m512i plo[10], phi[10];
-                  for (int c = 0; c < 10; c++) { plo[c] = zero; phi[c] = zero; }
+                      /* Iter i */
+                      t0 = _mm512_madd52lo_epu64(t0, vai0, a0);
+                      __m512i vm0 = _mm512_madd52lo_epu64(zero, t0, vinv);
+                      t1 = _mm512_madd52lo_epu64(t1, vai0, a1);
+                      t2 = _mm512_madd52lo_epu64(t2, vai0, a2);
+                      t3 = _mm512_madd52lo_epu64(t3, vai0, a3);
+                      t4 = _mm512_madd52lo_epu64(t4, vai0, a4);
+                      vm0 = _mm512_permutexvar_epi64(zero, vm0);
+                      t0 = _mm512_madd52lo_epu64(t0, vm0, n0);
+                      __m512i vc0 = _mm512_maskz_srli_epi64(0x01, t0, 52);
+                      t1 = _mm512_madd52lo_epu64(t1, vm0, n1);
+                      t2 = _mm512_madd52lo_epu64(t2, vm0, n2);
+                      t3 = _mm512_madd52lo_epu64(t3, vm0, n3);
+                      t4 = _mm512_madd52lo_epu64(t4, vm0, n4);
 
-                  /* Phase 1a: 10 off-diagonal 8x8 blocks (bi < bj) */
-                  for (int bi = 0; bi < 4; bi++) {
-                      __m512i w[6];
-                      for (int bj = bi + 1; bj < 5; bj++) w[bj] = av[bj];
-                      w[5] = zero;
-                      for (int k = 0; k < 8; k++) {
-                          __m512i vak = _mm512_set1_epi64((long long)a[8 * bi + k]);
-                          for (int c = bi + 1; c <= 5; c++) {
-                              plo[bi + c] = _mm512_madd52lo_epu64(plo[bi + c], vak, w[c]);
-                              phi[bi + c] = _mm512_madd52hi_epu64(phi[bi + c], vak, w[c]);
-                          }
-                          if (k < 7) {
-                              for (int c = 5; c > bi + 1; c--) w[c] = _mm512_alignr_epi64(w[c], w[c - 1], 7);
-                              w[bi + 1] = _mm512_alignr_epi64(w[bi + 1], zero, 7);
-                          }
-                      }
+                      t0 = _mm512_alignr_epi64(t1, t0, 1);
+                      t0 = _mm512_add_epi64(t0, vc0);
+                      t0 = _mm512_madd52hi_epu64(t0, vai0, a0);
+                      t0 = _mm512_madd52hi_epu64(t0, vm0, n0);
+
+                      /* Overlap Iter i+1's critical t0 chain with Iter i's t1..t4 tail */
+                      t0 = _mm512_madd52lo_epu64(t0, vai1, a0);
+                      __m512i vm1 = _mm512_madd52lo_epu64(zero, t0, vinv);
+
+                      t1 = _mm512_alignr_epi64(t2, t1, 1);
+                      t2 = _mm512_alignr_epi64(t3, t2, 1);
+                      t3 = _mm512_alignr_epi64(t4, t3, 1);
+                      t4 = _mm512_alignr_epi64(zero, t4, 1);
+
+                      t1 = _mm512_madd52hi_epu64(t1, vai0, a1);
+                      t2 = _mm512_madd52hi_epu64(t2, vai0, a2);
+                      t3 = _mm512_madd52hi_epu64(t3, vai0, a3);
+                      t4 = _mm512_madd52hi_epu64(t4, vai0, a4);
+                      t1 = _mm512_madd52hi_epu64(t1, vm0, n1);
+                      t2 = _mm512_madd52hi_epu64(t2, vm0, n2);
+                      t3 = _mm512_madd52hi_epu64(t3, vm0, n3);
+                      t4 = _mm512_madd52hi_epu64(t4, vm0, n4);
+
+                      /* Iter i+1 */
+                      vm1 = _mm512_permutexvar_epi64(zero, vm1);
+                      t0 = _mm512_madd52lo_epu64(t0, vm1, n0);
+                      __m512i vc1 = _mm512_maskz_srli_epi64(0x01, t0, 52);
+                      t1 = _mm512_madd52lo_epu64(t1, vai1, a1);
+                      t2 = _mm512_madd52lo_epu64(t2, vai1, a2);
+                      t3 = _mm512_madd52lo_epu64(t3, vai1, a3);
+                      t4 = _mm512_madd52lo_epu64(t4, vai1, a4);
+                      t1 = _mm512_madd52lo_epu64(t1, vm1, n1);
+                      t2 = _mm512_madd52lo_epu64(t2, vm1, n2);
+                      t3 = _mm512_madd52lo_epu64(t3, vm1, n3);
+                      t4 = _mm512_madd52lo_epu64(t4, vm1, n4);
+
+                      t0 = _mm512_alignr_epi64(t1, t0, 1);
+                      t0 = _mm512_add_epi64(t0, vc1);
+                      t0 = _mm512_madd52hi_epu64(t0, vai1, a0);
+                      t0 = _mm512_madd52hi_epu64(t0, vm1, n0);
+
+                      t1 = _mm512_alignr_epi64(t2, t1, 1);
+                      t2 = _mm512_alignr_epi64(t3, t2, 1);
+                      t3 = _mm512_alignr_epi64(t4, t3, 1);
+                      t4 = _mm512_alignr_epi64(zero, t4, 1);
+
+                      t1 = _mm512_madd52hi_epu64(t1, vai1, a1);
+                      t2 = _mm512_madd52hi_epu64(t2, vai1, a2);
+                      t3 = _mm512_madd52hi_epu64(t3, vai1, a3);
+                      t4 = _mm512_madd52hi_epu64(t4, vai1, a4);
+                      t1 = _mm512_madd52hi_epu64(t1, vm1, n1);
+                      t2 = _mm512_madd52hi_epu64(t2, vm1, n2);
+                      t3 = _mm512_madd52hi_epu64(t3, vm1, n3);
+                      t4 = _mm512_madd52hi_epu64(t4, vm1, n4);
                   }
 
-                  /* Phase 1b: upper triangles of 5 diagonal 8x8 blocks */
-                  for (int bi = 0; bi < 5; bi++) {
-                      __m512i u0 = av[bi], u1 = zero;
-                      for (int k = 0; k < 7; k++) {
-                          __m512i vak = _mm512_set1_epi64((long long)a[8 * bi + k]);
-                          if (diag_m0[k]) {
-                              plo[2 * bi] = _mm512_mask_madd52lo_epu64(plo[2 * bi], diag_m0[k], vak, u0);
-                              phi[2 * bi] = _mm512_mask_madd52hi_epu64(phi[2 * bi], diag_m0[k], vak, u0);
-                          }
-                          if (diag_m1[k]) {
-                              plo[2 * bi + 1] = _mm512_mask_madd52lo_epu64(plo[2 * bi + 1], diag_m1[k], vak, u1);
-                              phi[2 * bi + 1] = _mm512_mask_madd52hi_epu64(phi[2 * bi + 1], diag_m1[k], vak, u1);
-                          }
-                          u1 = _mm512_alignr_epi64(u1, u0, 7);
-                          u0 = _mm512_alignr_epi64(u0, zero, 7);
-                      }
-                  }
+                  /* Vectorized carry normalization directly in ZMM registers */
+                  do {
+                      __m512i c0 = _mm512_srli_epi64(t0, 52), c1 = _mm512_srli_epi64(t1, 52);
+                      __m512i c2 = _mm512_srli_epi64(t2, 52), c3 = _mm512_srli_epi64(t3, 52);
+                      __m512i c4 = _mm512_srli_epi64(t4, 52);
+                      t0 = _mm512_and_si512(t0, vmask52); t1 = _mm512_and_si512(t1, vmask52);
+                      t2 = _mm512_and_si512(t2, vmask52); t3 = _mm512_and_si512(t3, vmask52);
+                      t4 = _mm512_and_si512(t4, vmask52);
+                      t4 = _mm512_add_epi64(t4, _mm512_alignr_epi64(c4, c3, 7));
+                      t3 = _mm512_add_epi64(t3, _mm512_alignr_epi64(c3, c2, 7));
+                      t2 = _mm512_add_epi64(t2, _mm512_alignr_epi64(c2, c1, 7));
+                      t1 = _mm512_add_epi64(t1, _mm512_alignr_epi64(c1, c0, 7));
+                      t0 = _mm512_add_epi64(t0, _mm512_alignr_epi64(c0, zero, 7));
+                  } while (_mm512_test_epi64_mask(t0, vnot52) |
+                           _mm512_test_epi64_mask(t1, vnot52) |
+                           _mm512_test_epi64_mask(t2, vnot52) |
+                           _mm512_test_epi64_mask(t3, vnot52) |
+                           _mm512_test_epi64_mask(t4, vnot52));
 
-                  /* Phase 1c: double all cross-products, combine hi/lo, add diagonal squares a[i]^2 */
-                  __m512i p[10];
-                  for (int c = 0; c < 10; c++) {
-                      plo[c] = _mm512_add_epi64(plo[c], plo[c]);
-                      phi[c] = _mm512_add_epi64(phi[c], phi[c]);
-                  }
-                  p[0] = _mm512_add_epi64(plo[0], _mm512_alignr_epi64(phi[0], zero, 7));
-                  for (int c = 1; c < 10; c++) {
-                      p[c] = _mm512_add_epi64(plo[c], _mm512_alignr_epi64(phi[c], phi[c - 1], 7));
-                  }
-                  for (int bi = 0; bi < 5; bi++) {
-                      __m512i dlo = _mm512_madd52lo_epu64(zero, av[bi], av[bi]);
-                      __m512i dhi = _mm512_madd52hi_epu64(zero, av[bi], av[bi]);
-                      p[2 * bi]     = _mm512_add_epi64(p[2 * bi],     _mm512_permutex2var_epi64(dlo, idx_lo, dhi));
-                      p[2 * bi + 1] = _mm512_add_epi64(p[2 * bi + 1], _mm512_permutex2var_epi64(dlo, idx_hi, dhi));
-                  }
-
-                  /* Phase 2: 5-iteration 8-limb (416-bit) Block Montgomery Reduction */
-                  __m512i t0 = p[0], t1 = p[1], t2 = p[2], t3 = p[3], t4 = p[4], t5 = p[5];
-                  for (int b = 0; b < 5; b++) {
-                      uint64_t u[8] __attribute__((aligned(64)));
-                      _mm512_store_si512(u, t0);
-                      uint64_t cu = 0;
-                      for (int k = 0; k < 8; k++) { uint64_t v = u[k] + cu; u[k] = v & MASK52; cu = v >> 52; }
-                      t0 = _mm512_load_si512(u);
-                      t1 = _mm512_add_epi64(t1, _mm512_zextsi128_si512(_mm_cvtsi64_si128((long long)cu)));
-
-                      /* q[0..7] = (u * Ninv8) mod 2^416 in 15 ZMM instructions */
-                      __m512i vn = vninv, qlo = zero, qhi = zero;
-                      for (int k = 0; k < 7; k++) {
-                          __m512i vuk = _mm512_set1_epi64((long long)u[k]);
-                          qlo = _mm512_madd52lo_epu64(qlo, vuk, vn);
-                          qhi = _mm512_madd52hi_epu64(qhi, vuk, vn);
-                          vn = _mm512_alignr_epi64(vn, zero, 7);
-                      }
-                      qlo = _mm512_madd52lo_epu64(qlo, _mm512_set1_epi64((long long)u[7]), vn);
-                      __m512i qsum = _mm512_add_epi64(qlo, _mm512_alignr_epi64(qhi, zero, 7));
-
-                      uint64_t q[8] __attribute__((aligned(64)));
-                      _mm512_store_si512(q, qsum);
-                      uint64_t cq = 0;
-                      for (int k = 0; k < 8; k++) { uint64_t v = q[k] + cq; q[k] = v & MASK52; cq = v >> 52; }
-
-                      /* Reduce 8 limbs with precomputed q[0..7] (zero m-dependency!) */
-                      for (int k = 0; k < 8; k++) {
-                          __m512i vqk = _mm512_set1_epi64((long long)q[k]);
-                          t0 = _mm512_madd52lo_epu64(t0, vqk, n0);
-                          __m512i vcarry = _mm512_maskz_srli_epi64(0x01, t0, 52);
-                          t1 = _mm512_madd52lo_epu64(t1, vqk, n1);
-                          t2 = _mm512_madd52lo_epu64(t2, vqk, n2);
-                          t3 = _mm512_madd52lo_epu64(t3, vqk, n3);
-                          t4 = _mm512_madd52lo_epu64(t4, vqk, n4);
-
-                          t0 = _mm512_alignr_epi64(t1, t0, 1);
-                          t0 = _mm512_add_epi64(t0, vcarry);
-                          t0 = _mm512_madd52hi_epu64(t0, vqk, n0);
-
-                          t1 = _mm512_alignr_epi64(t2, t1, 1);
-                          t2 = _mm512_alignr_epi64(t3, t2, 1);
-                          t3 = _mm512_alignr_epi64(t4, t3, 1);
-                          t4 = _mm512_alignr_epi64(t5, t4, 1);
-                          t5 = _mm512_alignr_epi64(zero, t5, 1);
-
-                          t1 = _mm512_madd52hi_epu64(t1, vqk, n1);
-                          t2 = _mm512_madd52hi_epu64(t2, vqk, n2);
-                          t3 = _mm512_madd52hi_epu64(t3, vqk, n3);
-                          t4 = _mm512_madd52hi_epu64(t4, vqk, n4);
-                      }
-                      if (b < 4) t5 = p[6 + b];
-                  }
-
-                  uint64_t tmp[40] __attribute__((aligned(64)));
-                  _mm512_store_si512(tmp + 0, t0); _mm512_store_si512(tmp + 8, t1);
-                  _mm512_store_si512(tmp + 16, t2); _mm512_store_si512(tmp + 24, t3);
-                  _mm512_store_si512(tmp + 32, t4);
-                  uint64_t c = 0;
-                  for (int j = 0; j < LIMBS52; j++) { uint64_t v = tmp[j] + c; a[j] = v & MASK52; c = v >> 52; }
+                  a0 = t0; a1 = t1; a2 = t2; a3 = t3; a4 = t4;
+                  _mm512_store_si512(a + 0, a0); _mm512_store_si512(a + 8, a1);
+                  _mm512_store_si512(a + 16, a2); _mm512_store_si512(a + 24, a3);
+                  _mm512_store_si512(a + 32, a4);
               }
           }
-          #endif
 
-          typedef struct {
-              int cpu_id;
-              const BN_ULONG *np;
-              const BN_ULONG *n0;
-              const BN_ULONG *init_m;
-              BN_MONT_CTX *mont;
-              const BIGNUM *bnX;
-              atomic_int *stop_flag;
-              uint64_t ops_done;
-          } bg_arg_t;
+          int main(int argc, char **argv) {
+              const char *slot = argc > 1 ? argv[1] : "slot";
+              const char *cpu = argc > 2 ? argv[2] : "unknown";
 
-          static void *bg_worker(void *arg) {
-              bg_arg_t *a = (bg_arg_t *)arg;
-          #if defined(__linux__)
-              cpu_set_t set;
-              CPU_ZERO(&set);
-              CPU_SET(a->cpu_id, &set);
-              pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
-          #elif defined(__APPLE__)
-              pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
-          #endif
-              uint64_t ops = 0;
-          #ifdef USE_DIRECT_ASM
-              BN_ULONG x[LIMBS] __attribute__((aligned(64)));
-              BN_ULONG y[LIMBS] __attribute__((aligned(64)));
-              memcpy(x, a->init_m, sizeof(x));
-              memcpy(y, a->init_m, sizeof(y));
-              while (!atomic_load_explicit(a->stop_flag, memory_order_relaxed)) {
-                  for (int i = 0; i < 1000; i++) bn_mul_mont(x, x, y, a->np, a->n0, LIMBS);
-                  ops += 1000;
-              }
-          #else
-              BN_CTX *ctx = BN_CTX_new();
-              BIGNUM *x = BN_dup(a->bnX), *y = BN_dup(a->bnX);
-              while (!atomic_load_explicit(a->stop_flag, memory_order_relaxed)) {
-                  for (int i = 0; i < 1000; i++) BN_mod_mul_montgomery(x, x, y, a->mont, ctx);
-                  ops += 1000;
-              }
-              BN_free(x); BN_free(y); BN_CTX_free(ctx);
-          #endif
-              a->ops_done = ops;
-              return NULL;
-          }
-
-          int main(void) {
-              int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
-              uint64_t sibling_mask = 1ULL;
-          #if defined(__linux__)
-              FILE *sf = fopen("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", "r");
-              if (sf) {
-                  char buf[128] = {0};
-                  if (fgets(buf, sizeof(buf), sf)) {
-                      char *p = buf;
-                      while (*p) {
-                          int lo = (int)strtol(p, &p, 10), hi = lo;
-                          if (*p == '-') { p++; hi = (int)strtol(p, &p, 10); }
-                          for (int c = lo; c <= hi && c < 64; c++) sibling_mask |= (1ULL << c);
-                          if (*p == ',' || *p == '\n') p++; else break;
-                      }
-                  }
-                  fclose(sf);
-              }
               cpu_set_t set0;
               CPU_ZERO(&set0);
               CPU_SET(0, &set0);
               pthread_setaffinity_np(pthread_self(), sizeof(set0), &set0);
-          #elif defined(__APPLE__)
-              pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-          #endif
 
               BIGNUM *bnN = NULL, *bnX = NULL, *bnChk = BN_new();
               BN_hex2bn(&bnN, N_HEX);
@@ -444,95 +277,48 @@ jobs:
               BN_bn2lebinpad(bnX, (unsigned char *)init_m, 256);
               BN_ULONG n0[2] = { mont_inv64(np[0]), 0 };
 
-              const uint64_t VERIFY = 10000ULL;
-              uint64_t iters;
-              double t0, dt;
-
-              for (uint64_t i = 0; i < VERIFY; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
+              for (int i = 0; i < 10000; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
               BN_from_montgomery(bnChk, bnX, mont, ctx);
               char *sig_ref = BN_bn2hex(bnChk);
 
-              iters = 0; t0 = now_sec();
-              while ((dt = now_sec() - t0) < 1.8) {
+              uint64_t iters = 0;
+              double t0 = now_sec(), dt = 0;
+              while ((dt = now_sec() - t0) < 2.0) {
                   for (int i = 0; i < 10000; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
                   iters += 10000;
               }
-              double best_rate = iters / dt;
-              int best_kind = 0;
-              printf("[1] OpenSSL BN_MONT wrapper : %5.2f M ops/s (%6.1f ns) | sig=%.16s (REF)\n",
-                     best_rate / 1e6, (dt * 1e9) / iters, sig_ref);
+              double r_ossl = iters / dt;
 
-          #ifdef USE_DIRECT_ASM
-              BN_ULONG da[LIMBS] __attribute__((aligned(64)));
-              BN_ULONG db[LIMBS] __attribute__((aligned(64)));
-              memcpy(da, init_m, sizeof(da));
-              for (uint64_t i = 0; i < VERIFY / 2; i++) {
-                  bn_mul_mont(db, da, da, np, n0, LIMBS);
-                  bn_mul_mont(da, db, db, np, n0, LIMBS);
-              }
-              BN_lebin2bn((const unsigned char *)da, 256, bnChk);
-              BN_from_montgomery(bnChk, bnChk, mont, ctx);
-              char *sig_dir = BN_bn2hex(bnChk);
-
-              iters = 0; t0 = now_sec();
-              while ((dt = now_sec() - t0) < 1.8) {
-                  for (int i = 0; i < 5000; i++) {
-                      bn_mul_mont(db, da, da, np, n0, LIMBS);
-                      bn_mul_mont(da, db, db, np, n0, LIMBS);
-                  }
-                  iters += 10000;
-              }
-              double r_dir = iters / dt;
-              if (r_dir > best_rate) { best_rate = r_dir; best_kind = 1; }
-              printf("[2] OpenSSL Direct ASM      : %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
-                     r_dir / 1e6, (dt * 1e9) / iters, sig_dir, !strcmp(sig_ref, sig_dir) ? "MATCH" : "MISMATCH");
-              OPENSSL_free(sig_dir);
-          #endif
-
-          #if defined(__x86_64__)
-              uint64_t N52[48] __attribute__((aligned(64))) = {0};
-              uint64_t X52_init[48] __attribute__((aligned(64))) = {0};
-              uint64_t Ninv8[8] __attribute__((aligned(64))) = {0};
-              uint64_t inv52 = 0;
+              double r_v1 = 0, r_u2 = 0;
+              int ok_v1 = 0, ok_u2 = 0;
               int has_ifma = __builtin_cpu_supports("avx512ifma");
 
               if (has_ifma) {
                   BIGNUM *bnR52 = BN_new(), *bnR52inv = BN_new(), *bnX52 = BN_new(), *bnOrigX = NULL;
-                  BIGNUM *bnR8 = BN_new(), *bnNinv8 = BN_new();
                   BN_hex2bn(&bnOrigX, X_HEX);
                   BN_set_bit(bnR52, 2080);
                   BN_mod_inverse(bnR52inv, bnR52, bnN, ctx);
                   BN_mod_mul(bnX52, bnOrigX, bnR52, bnN, ctx);
 
-                  BN_set_bit(bnR8, 416);
-                  BN_mod_inverse(bnNinv8, bnN, bnR8, ctx);
-                  BN_sub(bnNinv8, bnR8, bnNinv8);
-
-                  uint64_t rawN[34] = {0}, rawX[34] = {0}, rawI8[10] = {0};
+                  uint64_t rawN[34] = {0}, rawX[34] = {0};
                   BN_bn2lebinpad(bnN, (unsigned char *)rawN, 256);
                   BN_bn2lebinpad(bnX52, (unsigned char *)rawX, 256);
-                  BN_bn2lebinpad(bnNinv8, (unsigned char *)rawI8, 52);
 
+                  uint64_t N52[48] __attribute__((aligned(64))) = {0};
+                  uint64_t X52_init[48] __attribute__((aligned(64))) = {0};
                   for (int i = 0; i < LIMBS52; i++) {
                       int bit = i * 52, idx = bit >> 6, sh = bit & 63;
                       uint64_t vn = rawN[idx] >> sh, vx = rawX[idx] >> sh;
                       if (sh > 12) { vn |= rawN[idx + 1] << (64 - sh); vx |= rawX[idx + 1] << (64 - sh); }
                       N52[i] = vn & MASK52; X52_init[i] = vx & MASK52;
                   }
-                  for (int i = 0; i < 8; i++) {
-                      int bit = i * 52, idx = bit >> 6, sh = bit & 63;
-                      uint64_t vi = rawI8[idx] >> sh;
-                      if (sh > 12) vi |= rawI8[idx + 1] << (64 - sh);
-                      Ninv8[i] = vi & MASK52;
-                  }
-                  inv52 = mont_inv64(N52[0]) & MASK52;
+                  uint64_t inv52 = mont_inv64(N52[0]) & MASK52;
 
-                  for (int k = 0; k < 3; k++) {
+                  for (int k = 0; k < 2; k++) {
                       uint64_t X52[48] __attribute__((aligned(64)));
                       memcpy(X52, X52_init, sizeof(X52));
-                      if (k == 0) x86_ifma_cios_v1(X52, N52, inv52, VERIFY);
-                      else if (k == 1) x86_ifma_cios_zmm(X52, N52, inv52, VERIFY);
-                      else x86_ifma_block8_sos(X52, N52, Ninv8, VERIFY);
+                      if (k == 0) ifma_cios_zmm_v1(X52, N52, inv52, 10000);
+                      else ifma_cios_zmm_u2_reg(X52, N52, inv52, 10000);
 
                       uint64_t outW[34] = {0};
                       for (int i = 0; i < LIMBS52; i++) {
@@ -543,72 +329,35 @@ jobs:
                       BN_lebin2bn((const unsigned char *)outW, 34 * 8, bnChk);
                       BN_mod_mul(bnChk, bnChk, bnR52inv, bnN, ctx);
                       char *sig = BN_bn2hex(bnChk);
+                      int ok = !strcmp(sig_ref, sig);
+                      OPENSSL_free(sig);
 
                       iters = 0; t0 = now_sec();
-                      while ((dt = now_sec() - t0) < 1.8) {
-                          if (k == 0) x86_ifma_cios_v1(X52, N52, inv52, 10000);
-                          else if (k == 1) x86_ifma_cios_zmm(X52, N52, inv52, 10000);
-                          else x86_ifma_block8_sos(X52, N52, Ninv8, 10000);
+                      while ((dt = now_sec() - t0) < 2.2) {
+                          if (k == 0) ifma_cios_zmm_v1(X52, N52, inv52, 10000);
+                          else ifma_cios_zmm_u2_reg(X52, N52, inv52, 10000);
                           iters += 10000;
                       }
-                      double rk = iters / dt;
-                      int ok = !strcmp(sig_ref, sig);
-                      if (ok && rk > best_rate) { best_rate = rk; best_kind = 2 + k; }
-                      const char *names[3] = { "IFMA CIOS v1 (baseline)  ", "IFMA Pure-ZMM CIOS       ", "IFMA 8-Limb Block-REDC   " };
-                      printf("[%d] %s: %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
-                             3 + k, names[k], rk / 1e6, (dt * 1e9) / iters, sig, ok ? "MATCH" : "MISMATCH");
-                      OPENSSL_free(sig);
+                      if (k == 0) { r_v1 = iters / dt; ok_v1 = ok; }
+                      else { r_u2 = iters / dt; ok_u2 = ok; }
                   }
-                  BN_free(bnNinv8); BN_free(bnR8); BN_free(bnOrigX); BN_free(bnX52); BN_free(bnR52inv); BN_free(bnR52);
+                  BN_free(bnOrigX); BN_free(bnX52); BN_free(bnR52inv); BN_free(bnR52);
+              }
+
+              double best = r_ossl;
+              if (ok_v1 && r_v1 > best) best = r_v1;
+              if (ok_u2 && r_u2 > best) best = r_u2;
+
+              if (has_ifma) {
+                  printf("| `%s` | %s | %.2f M/s | **%.2f M/s** (%.1f ns) | **%.2f M/s** (%.1f ns) | **%.2e** |\n",
+                         slot, cpu, r_ossl / 1e6,
+                         r_v1 / 1e6, 1e9 / r_v1,
+                         r_u2 / 1e6, 1e9 / r_u2,
+                         best * 21420.0);
               } else {
-                  printf("[3] x86 AVX-512 IFMA        : (CPU lacks AVX-512 IFMA)\n");
+                  printf("| `%s` | %s | %.2f M/s (%.1f ns) | N/A | N/A | %.2e |\n",
+                         slot, cpu, r_ossl / 1e6, 1e9 / r_ossl, best * 21420.0);
               }
-          #endif
-
-              /* HT-Safe Pipeline Test using the WINNING engine on Core 0 */
-              int bg_cpus[64], n_bg = 0;
-              for (int c = 0; c < ncpus && c < 64; c++) {
-                  if (!(sibling_mask & (1ULL << c))) bg_cpus[n_bg++] = c;
-              }
-              atomic_int stop_bg = 0;
-              pthread_t tids[64];
-              bg_arg_t args[64];
-              for (int i = 0; i < n_bg; i++) {
-                  args[i] = (bg_arg_t){ bg_cpus[i], np, n0, init_m, mont, bnX, &stop_bg, 0 };
-                  pthread_create(&tids[i], NULL, bg_worker, &args[i]);
-              }
-
-          #if defined(__x86_64__)
-              uint64_t X52p[48] __attribute__((aligned(64)));
-              memcpy(X52p, X52_init, sizeof(X52p));
-          #endif
-              iters = 0; t0 = now_sec();
-              while ((dt = now_sec() - t0) < 2.2) {
-          #if defined(__x86_64__)
-                  if (best_kind == 2) x86_ifma_cios_v1(X52p, N52, inv52, 10000);
-                  else if (best_kind == 3) x86_ifma_cios_zmm(X52p, N52, inv52, 10000);
-                  else if (best_kind == 4) x86_ifma_block8_sos(X52p, N52, Ninv8, 10000);
-                  else
-          #endif
-                  {
-          #ifdef USE_DIRECT_ASM
-                      for (int i = 0; i < 5000; i++) {
-                          bn_mul_mont(db, da, da, np, n0, LIMBS);
-                          bn_mul_mont(da, db, db, np, n0, LIMBS);
-                      }
-          #else
-                      for (int i = 0; i < 10000; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
-          #endif
-                  }
-                  iters += 10000;
-              }
-              double pipe_rate = iters / dt;
-              atomic_store(&stop_bg, 1);
-              uint64_t bg_total = 0;
-              for (int i = 0; i < n_bg; i++) { pthread_join(tids[i], NULL); bg_total += args[i].ops_done; }
-              printf("[P] HT-Safe Pipeline (%d bg) : core0=%.2f M/s (%.1f%% kept) | bg-prover=%.2f M mul/s | 5h57m est=%.2e steps\n",
-                     n_bg, pipe_rate / 1e6, (pipe_rate / best_rate) * 100.0,
-                     (bg_total / dt) / 1e6, pipe_rate * 21420.0);
 
               OPENSSL_free(sig_ref);
               BN_free(bnChk); BN_MONT_CTX_free(mont); BN_CTX_free(ctx); BN_free(bnN); BN_free(bnX);
@@ -616,51 +365,17 @@ jobs:
           }
           CEOF
 
-      - name: Compile and run benchmark
-        shell: bash
+      - name: Compile, run, and write to GitHub Workflow Summary
         env:
           SLOT_NAME: ${{ matrix.name }}
         run: |
-          echo "=== Slot: $SLOT_NAME ($(uname -s) $(uname -m)) ==="
-          OS="$(uname -s)"
-          if [ "$OS" = "Darwin" ]; then
-            sysctl -n machdep.cpu.brand_string hw.ncpu hw.physicalcpu || true
-            OSSL="$(brew --prefix openssl@3)"
-            ARCH_FLAG="-mcpu=native"
-            [ "$(uname -m)" = "x86_64" ] && ARCH_FLAG="-march=native"
-            if [ -f "$OSSL/lib/libcrypto.a" ] && clang -O3 $ARCH_FLAG -flto -DUSE_DIRECT_ASM \
-                -I"$OSSL/include" bench_ultra.c "$OSSL/lib/libcrypto.a" -lpthread -o bench 2>/dev/null; then
-              echo "Build: macOS Static libcrypto.a (Direct bn_mul_mont ASM)"
-            else
-              echo "Build: macOS Dynamic -lcrypto"
-              clang -O3 $ARCH_FLAG -flto -I"$OSSL/include" -L"$OSSL/lib" bench_ultra.c -lcrypto -lpthread -o bench
-            fi
-            ./bench
-          elif [ "$OS" = "Linux" ]; then
-            lscpu | grep -E "Model name|CPU\(s\)|Thread|Core" || true
-            MULTIARCH=$(cc -print-multiarch)
-            LIBCRYPTO_A="/usr/lib/$MULTIARCH/libcrypto.a"
-            JENT_LIB=$(ls /usr/lib/$MULTIARCH/libjitterentropy.so* 2>/dev/null | head -n1 || true)
-            if [ -f "$LIBCRYPTO_A" ] && cc -O3 -march=native -flto -DUSE_DIRECT_ASM bench_ultra.c \
-                "$LIBCRYPTO_A" $JENT_LIB -lz -lzstd -ldl -lpthread -o bench 2>/dev/null; then
-              echo "Build: Linux Static libcrypto.a (Direct bn_mul_mont ASM)"
-            elif [ -f "$LIBCRYPTO_A" ] && cc -O3 -mcpu=native -flto -DUSE_DIRECT_ASM bench_ultra.c \
-                "$LIBCRYPTO_A" $JENT_LIB -lz -lzstd -ldl -lpthread -o bench 2>/dev/null; then
-              echo "Build: Linux Static libcrypto.a (Direct bn_mul_mont ASM)"
-            else
-              echo "Build: Linux Shared -lcrypto"
-              cc -O3 -march=native -flto bench_ultra.c -lcrypto -lpthread -o bench || \
-                cc -O3 -mcpu=native -flto bench_ultra.c -lcrypto -lpthread -o bench
-            fi
-            ./bench
-          else
-            powershell -Command "(Get-CimInstance Win32_Processor).Name" || true
-            if [ -x /c/msys64/ucrt64/bin/gcc.exe ]; then
-              export PATH="/c/msys64/ucrt64/bin:$PATH"
-              gcc -O3 -march=native bench_ultra.c -lcrypto -lpthread -o bench.exe
-            else
-              export PATH="/c/msys64/clangarm64/bin:$PATH"
-              clang -O3 -mcpu=native bench_ultra.c -lcrypto -lpthread -o bench.exe
-            fi
-            ./bench.exe
-          fi
+          CPU_MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
+          cc -O3 -march=native -flto bench_zmm.c -lcrypto -lpthread -o bench_zmm
+          ROW=$(./bench_zmm "$SLOT_NAME" "$CPU_MODEL")
+          echo "$ROW"
+          {
+            echo "### $SLOT_NAME ($CPU_MODEL)"
+            echo "| Slot | CPU | OpenSSL | ZMM CIOS v1 | ZMM 2x-Unrolled Reg-Pinned | 5h57m Steps |"
+            echo "| :--- | :--- | :--- | :--- | :--- | :--- |"
+            echo "$ROW"
+          } >> "$GITHUB_STEP_SUMMARY"

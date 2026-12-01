@@ -29,11 +29,6 @@ jobs:
           #include <string.h>
           #include <time.h>
 
-          #ifdef USE_DIRECT_ASM
-          extern int bn_mul_mont(BN_ULONG *rp, const BN_ULONG *ap, const BN_ULONG *bp,
-                                 const BN_ULONG *np, const BN_ULONG *n0, int num);
-          #endif
-
           static const char *N_HEX =
               "c90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22"
               "514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245"
@@ -90,7 +85,7 @@ jobs:
               BN_ULONG init_m[32] __attribute__((aligned(64))) = {0};
               BN_bn2lebinpad(bnN, (unsigned char *)np, 256);
               BN_bn2lebinpad(bnX, (unsigned char *)init_m, 256);
-              BN_ULONG n0[2] = { mont_inv64(np[0]), 0 };
+              BN_ULONG inv = mont_inv64(np[0]);
 
               for (int i = 0; i < 10000; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
               BN_from_montgomery(bnChk, bnX, mont, ctx);
@@ -103,54 +98,27 @@ jobs:
                   iters += 10000;
               }
               double rate_ssl = iters / dt;
-              printf("1) OpenSSL BN_MONT wrapper : %.2f M ops/s (%.1f ns/step) | 5h45m: %.2e steps | sig=%.16s\n",
+              printf("1) OpenSSL BN_MONT ASM    : %.2f M ops/s (%.1f ns/step) | 5h45m: %.2e steps | sig=%.16s\n",
                      rate_ssl / 1e6, (dt * 1e9) / iters, rate_ssl * 20700.0, sig_ssl);
-
-          #ifdef USE_DIRECT_ASM
-              BN_ULONG a[32] __attribute__((aligned(64)));
-              BN_ULONG b[32] __attribute__((aligned(64)));
-              memcpy(a, init_m, sizeof(a));
-              for (int i = 0; i < 5000; i++) {
-                  bn_mul_mont(b, a, a, np, n0, 32);
-                  bn_mul_mont(a, b, b, np, n0, 32);
-              }
-              BN_lebin2bn((const unsigned char *)a, 256, bnChk);
-              BN_from_montgomery(bnChk, bnChk, mont, ctx);
-              char *sig_dir = BN_bn2hex(bnChk);
-
-              iters = 0; t0 = now_sec();
-              while ((dt = now_sec() - t0) < 2.5) {
-                  for (int i = 0; i < 5000; i++) {
-                      bn_mul_mont(b, a, a, np, n0, 32);
-                      bn_mul_mont(a, b, b, np, n0, 32);
-                  }
-                  iters += 10000;
-              }
-              double rate_dir = iters / dt;
-              printf("2) OpenSSL Direct ASM      : %.2f M ops/s (%.1f ns/step) | 5h45m: %.2e steps | sig=%.16s (%s)\n",
-                     rate_dir / 1e6, (dt * 1e9) / iters, rate_dir * 20700.0, sig_dir,
-                     strcmp(sig_ssl, sig_dir) == 0 ? "MATCH" : "MISMATCH");
-              OPENSSL_free(sig_dir);
-          #endif
 
               mp_limb_t gx[32] __attribute__((aligned(64)));
               memcpy(gx, init_m, sizeof(gx));
-              for (int i = 0; i < 10000; i++) gmp_mont_sqr(gx, np, n0[0]);
+              for (int i = 0; i < 10000; i++) gmp_mont_sqr(gx, np, inv);
               BN_lebin2bn((const unsigned char *)gx, 256, bnChk);
               BN_from_montgomery(bnChk, bnChk, mont, ctx);
               char *sig_gmp = BN_bn2hex(bnChk);
 
               iters = 0; t0 = now_sec();
               while ((dt = now_sec() - t0) < 2.5) {
-                  for (int i = 0; i < 10000; i++) gmp_mont_sqr(gx, np, n0[0]);
+                  for (int i = 0; i < 10000; i++) gmp_mont_sqr(gx, np, inv);
                   iters += 10000;
               }
               double rate_gmp = iters / dt;
-              printf("3) GMP mpn_sqr+addmul ASM  : %.2f M ops/s (%.1f ns/step) | 5h45m: %.2e steps | sig=%.16s (%s)\n",
+              printf("2) GMP mpn_sqr+addmul ASM : %.2f M ops/s (%.1f ns/step) | 5h45m: %.2e steps | sig=%.16s (%s)\n",
                      rate_gmp / 1e6, (dt * 1e9) / iters, rate_gmp * 20700.0, sig_gmp,
                      strcmp(sig_ssl, sig_gmp) == 0 ? "MATCH" : "MISMATCH");
 
-              /* 4-Core OpenMP Prover (WIN_BITS=10, stack uint64_t[4], M=108000, B=2500 -> 1/100th of 5h45m) */
+              /* 4-Core OpenMP Prover (WIN_BITS=10, stack uint64_t[4], 1/100th of 5h45m) */
               int threads = omp_get_max_threads();
               const uint64_t M = 108000, B = 2500, WIN = 10;
               t0 = now_sec();
@@ -188,7 +156,7 @@ jobs:
                   BN_CTX_free(pctx);
               }
               double dt_proof = now_sec() - t0;
-              printf("4) OpenMP Prover (%d cores, WIN=10): %.2f s (1/100th) -> Full 5h45m proof est: ~%.1f min\n",
+              printf("3) OpenMP Prover (%d cores, WIN=10): %.2f s (1/100th) -> Full 5h45m proof est: ~%.1f min\n",
                      threads, dt_proof, (dt_proof * 100.0) / 60.0);
 
               OPENSSL_free(sig_gmp);
@@ -199,17 +167,6 @@ jobs:
           CEOF
 
           echo "=== Runner: ${{ matrix.runner }} ($(uname -m)) ==="
-          mkdir -p /tmp/mont_objs && cd /tmp/mont_objs
-          LIBCRYPTO_A="/usr/lib/$(cc -print-multiarch)/libcrypto.a"
-          MONT_OBJ=""
-          if [ -f "$LIBCRYPTO_A" ]; then
-            MONT_OBJ=$(nm -g --defined-only "$LIBCRYPTO_A" 2>/dev/null | awk '/\.o:$/{f=$1; sub(/:$/,"",f)} / T bn_mul_mont$/{print f; exit}')
-          fi
-          if [ -n "$MONT_OBJ" ]; then
-            ar x "$LIBCRYPTO_A" "$MONT_OBJ"
-            cc -O3 -march=native -flto -fopenmp -DUSE_DIRECT_ASM /tmp/bench.c "/tmp/mont_objs/$MONT_OBJ" -lcrypto -lgmp -o /tmp/bench
-            echo "Linked direct OpenSSL ASM object: $MONT_OBJ"
-          else
-            cc -O3 -march=native -flto -fopenmp /tmp/bench.c -lcrypto -lgmp -o /tmp/bench
-          fi
+          cc -O3 -march=native -flto -fopenmp /tmp/bench.c -lcrypto -lgmp -o /tmp/bench || \
+            cc -O3 -mcpu=native -flto -fopenmp /tmp/bench.c -lcrypto -lgmp -o /tmp/bench
           /tmp/bench

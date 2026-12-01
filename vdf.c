@@ -18,10 +18,9 @@
 #define MOD_BITS 2048
 #define MOD_BYTES 256
 #define MOD_HEX 512
-#define BLOCK_SIZE 250000ULL
-#define PIP_W 16
-#define PIP_BUCKETS (1 << PIP_W)
-#define PIP_DIGITS (BLOCK_SIZE / PIP_W) /* 250000 / 16 = 15625 exact */
+#define BLOCK_SIZE 32768ULL
+#define MAX_PIP_W 17
+#define MAX_PIP_BUCKETS (1 << MAX_PIP_W)
 #define LIMBS52 40
 #define MASK52 0x000fffffffffffffULL
 
@@ -81,19 +80,21 @@ static void derive_challenge_prime(BIGNUM *l, const char *sN, const char *sx,
     }
 }
 
-static int has_small_factor(const BIGNUM *N, BN_CTX *ctx) {
-    BIGNUM *g = BN_new(), *p = BN_new();
-    BN_set_word(p, 3);
-    int found = 0;
-    while (BN_get_word(p) < 1048576UL) {
-        BN_gcd(g, N, p, ctx);
-        if (!BN_is_one(g)) { found = 1; break; }
-        BN_add_word(p, 2);
-        while (!BN_check_prime(p, ctx, NULL)) BN_add_word(p, 2);
+static int has_small_factor(const BIGNUM *N) {
+    static uint8_t is_comp[1048576];
+    static int sieve_ready = 0;
+    if (!sieve_ready) {
+        for (uint32_t i = 3; i < 1024; i += 2) {
+            if (!is_comp[i]) {
+                for (uint32_t j = i * i; j < 1048576; j += 2 * i) is_comp[j] = 1;
+            }
+        }
+        sieve_ready = 1;
     }
-    BN_free(g);
-    BN_free(p);
-    return found;
+    for (uint32_t p = 3; p < 1048576; p += 2) {
+        if (!is_comp[p] && BN_mod_word(N, p) == 0) return 1;
+    }
+    return 0;
 }
 
 static void cmd_init(const char *seed) {
@@ -112,7 +113,7 @@ static void cmd_init(const char *seed) {
     BN_bin2bn(nbuf, MOD_BYTES, N);
     BN_set_bit(N, MOD_BITS - 1);
     BN_set_bit(N, 0);
-    while (has_small_factor(N, ctx)) BN_add_word(N, 2);
+    while (has_small_factor(N)) BN_add_word(N, 2);
 
     uint8_t xbuf[32];
     EVP_MD_CTX *md = EVP_MD_CTX_new();
@@ -324,7 +325,7 @@ static void ifma_sqr_steps(uint64_t a[48], const uint64_t N[48], uint64_t inv52,
 #endif
 
 /* =========================================================================
- * 4-Core OpenMP Pippenger Bucket Prover (k = 16, 15,625 independent digits)
+ * 4-Core OpenMP Adaptive Pippenger Bucket Prover (Zero-BN Remainder Math)
  * ========================================================================= */
 static inline int cmp256(const uint64_t r[4], const uint64_t l[4]) {
     if (r[3] != l[3]) return r[3] > l[3] ? 1 : -1;
@@ -343,9 +344,48 @@ static inline void sub256(uint64_t r[4], const uint64_t l[4]) {
     }
 }
 
-static inline uint32_t next_bucket16(uint64_t r[4], const uint64_t l[4]) {
+static inline void mont_mul256(uint64_t r[4], const uint64_t a[4], const uint64_t b[4],
+                               const uint64_t l[4], uint64_t l_inv) {
+    uint64_t t[6] = {0};
+    for (int i = 0; i < 4; i++) {
+        uint64_t c = 0, ai = a[i];
+        for (int j = 0; j < 4; j++) {
+            __uint128_t p = (__uint128_t)ai * b[j] + t[j] + c;
+            t[j] = (uint64_t)p;
+            c = (uint64_t)(p >> 64);
+        }
+        __uint128_t s = (__uint128_t)t[4] + c;
+        t[4] = (uint64_t)s;
+        t[5] = (uint64_t)(s >> 64);
+
+        uint64_t m = t[0] * l_inv;
+        __uint128_t p0 = (__uint128_t)m * l[0] + t[0];
+        c = (uint64_t)(p0 >> 64);
+        for (int j = 1; j < 4; j++) {
+            __uint128_t p = (__uint128_t)m * l[j] + t[j] + c;
+            t[j - 1] = (uint64_t)p;
+            c = (uint64_t)(p >> 64);
+        }
+        s = (__uint128_t)t[4] + c;
+        t[3] = (uint64_t)s;
+        t[4] = t[5] + (uint64_t)(s >> 64);
+        t[5] = 0;
+    }
+    if (t[4] != 0 || cmp256(t, l) >= 0) {
+        uint64_t bw = 0;
+        for (int i = 0; i < 4; i++) {
+            __uint128_t d = (__uint128_t)t[i] - l[i] - bw;
+            r[i] = (uint64_t)d;
+            bw = (d >> 127) & 1;
+        }
+    } else {
+        memcpy(r, t, 4 * sizeof(uint64_t));
+    }
+}
+
+static inline uint32_t next_bucket_w(uint64_t r[4], const uint64_t l[4], uint32_t wbits) {
     uint32_t u = 0;
-    for (int bit = 0; bit < PIP_W; bit++) {
+    for (uint32_t bit = 0; bit < wbits; bit++) {
         uint64_t top = r[3] >> 63;
         r[3] = (r[3] << 1) | (r[2] >> 63);
         r[2] = (r[2] << 1) | (r[1] >> 63);
@@ -360,96 +400,121 @@ static inline uint32_t next_bucket16(uint64_t r[4], const uint64_t l[4]) {
     return u;
 }
 
+static uint32_t choose_pip_w(uint64_t M) {
+    uint32_t w = 2;
+    while ((1ULL << (w + 1)) <= M && w < MAX_PIP_W) w++;
+    return w;
+}
+
 static void generate_proof_pippenger(BIGNUM *pi_out, const BIGNUM *N, BN_MONT_CTX *mont,
                                      const char *sN, const char *sx, const char *sy,
                                      BIGNUM **C_mont, uint64_t M, BN_CTX *ctx) {
-    /* Restore full CPU affinity so OpenMP spans all available cores */
     int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
     cpu_set_t full_set;
     CPU_ZERO(&full_set);
     for (int c = 0; c < ncpus && c < CPU_SETSIZE; c++) CPU_SET(c, &full_set);
     sched_setaffinity(0, sizeof(full_set), &full_set);
 
+    uint32_t w = choose_pip_w(M);
+    uint32_t num_buckets = 1U << w;
+    uint32_t D = (uint32_t)((BLOCK_SIZE + w - 1) / w);
+    uint32_t w0 = (uint32_t)(BLOCK_SIZE - (uint64_t)(D - 1) * w);
+
     uint64_t T = M * BLOCK_SIZE;
-    BIGNUM *l_bn = BN_new(), *two = BN_new(), *exp_b = BN_new(), *step_b = BN_new();
+    BIGNUM *l_bn = BN_new(), *two = BN_new(), *exp_b = BN_new(), *step_b = BN_new(), *R256 = BN_new();
     derive_challenge_prime(l_bn, sN, sx, sy, T, ctx);
 
     uint64_t l_u64[4] = {0};
     BN_bn2lebinpad(l_bn, (unsigned char *)l_u64, 32);
+    uint64_t l_inv = mont_inv64(l_u64[0]);
 
     BN_set_word(two, 2);
     BN_set_word(exp_b, BLOCK_SIZE);
     BN_mod_exp(step_b, two, exp_b, l_bn, ctx);
 
+    /* Precompute rem_base[k] = 2^((M - 1 - k) * BLOCK_SIZE) mod l once in O(M) */
+    uint64_t (*rem_base)[4] = malloc(sizeof(uint64_t[4]) * (size_t)M);
+    BIGNUM *cur_r = BN_new();
+    BN_one(cur_r);
+    for (int64_t k = (int64_t)M - 1; k >= 0; k--) {
+        BN_bn2lebinpad(cur_r, (unsigned char *)rem_base[k], 32);
+        if (k > 0) BN_mod_mul(cur_r, cur_r, step_b, l_bn, ctx);
+    }
+
+    /* Precompute pow2_mont[d] = (2^bit_offset[d] * 2^256) mod l once in O(D) */
+    BN_set_bit(R256, 256);
+    BN_nnmod(R256, R256, l_bn, ctx);
+    uint64_t (*pow2_mont)[4] = malloc(sizeof(uint64_t[4]) * (size_t)D);
+    BIGNUM *p2 = BN_new();
+    for (uint32_t d = 0; d < D; d++) {
+        uint32_t bit_offset = (d == 0) ? 0 : (w0 + (d - 1) * w);
+        BN_set_word(exp_b, bit_offset);
+        BN_mod_exp(p2, two, exp_b, l_bn, ctx);
+        BN_mod_mul(p2, p2, R256, l_bn, ctx);
+        BN_bn2lebinpad(p2, (unsigned char *)pow2_mont[d], 32);
+    }
+
     BIGNUM *one_m = BN_new();
     BN_one(one_m);
     BN_to_montgomery(one_m, one_m, mont, ctx);
 
-    BIGNUM **D = malloc(sizeof(BIGNUM *) * PIP_DIGITS);
+    BIGNUM **D_acc = malloc(sizeof(BIGNUM *) * (size_t)D);
 
     #pragma omp parallel
     {
         BN_CTX *pctx = BN_CTX_new();
-        BIGNUM **buckets = malloc(sizeof(BIGNUM *) * PIP_BUCKETS);
-        for (int v = 1; v < PIP_BUCKETS; v++) buckets[v] = BN_new();
-
-        BIGNUM *r_bn = BN_new(), *e_bn = BN_new(), *two_p = BN_new();
-        BN_set_word(two_p, 2);
+        BIGNUM **buckets = malloc(sizeof(BIGNUM *) * num_buckets);
+        for (uint32_t v = 1; v < num_buckets; v++) buckets[v] = BN_new();
 
         #pragma omp for schedule(dynamic, 1)
-        for (uint64_t d = 0; d < PIP_DIGITS; d++) {
-            for (int v = 1; v < PIP_BUCKETS; v++) BN_copy(buckets[v], one_m);
+        for (uint32_t d = 0; d < D; d++) {
+            for (uint32_t v = 1; v < num_buckets; v++) BN_copy(buckets[v], one_m);
+            uint32_t win_bits = (d == 0) ? w0 : w;
 
-            uint64_t e0 = BLOCK_SIZE - (d + 1) * PIP_W;
-            BN_set_word(e_bn, e0);
-            BN_mod_exp(r_bn, two_p, e_bn, l_bn, pctx);
-
-            for (int64_t k = (int64_t)M - 1; k >= 0; k--) {
-                uint64_t r_u64[4] = {0};
-                BN_bn2lebinpad(r_bn, (unsigned char *)r_u64, 32);
-                uint32_t u = next_bucket16(r_u64, l_u64);
+            for (uint64_t k = 0; k < M; k++) {
+                uint64_t r_u64[4];
+                mont_mul256(r_u64, rem_base[k], pow2_mont[d], l_u64, l_inv);
+                uint32_t u = next_bucket_w(r_u64, l_u64, win_bits);
                 if (u > 0) {
                     BN_mod_mul_montgomery(buckets[u], buckets[u], C_mont[k], mont, pctx);
-                }
-                if (k > 0) {
-                    BN_mod_mul(r_bn, r_bn, step_b, l_bn, pctx);
                 }
             }
 
             BIGNUM *running = BN_dup(one_m);
             BIGNUM *dsum = BN_dup(one_m);
-            for (int v = PIP_BUCKETS - 1; v >= 1; v--) {
+            for (int32_t v = (int32_t)num_buckets - 1; v >= 1; v--) {
                 BN_mod_mul_montgomery(running, running, buckets[v], mont, pctx);
                 BN_mod_mul_montgomery(dsum, dsum, running, mont, pctx);
             }
-            D[d] = dsum;
+            D_acc[d] = dsum;
             BN_free(running);
         }
 
-        for (int v = 1; v < PIP_BUCKETS; v++) BN_free(buckets[v]);
+        for (uint32_t v = 1; v < num_buckets; v++) BN_free(buckets[v]);
         free(buckets);
-        BN_free(r_bn);
-        BN_free(e_bn);
-        BN_free(two_p);
         BN_CTX_free(pctx);
     }
 
-    BIGNUM *pi_m = BN_dup(one_m);
-    for (int64_t d = (int64_t)PIP_DIGITS - 1; d >= 0; d--) {
-        if (d < (int64_t)PIP_DIGITS - 1) {
-            for (int s = 0; s < PIP_W; s++) {
-                BN_mod_mul_montgomery(pi_m, pi_m, pi_m, mont, ctx);
-            }
+    BIGNUM *pi_m = BN_dup(D_acc[0]);
+    BN_free(D_acc[0]);
+    for (uint32_t d = 1; d < D; d++) {
+        for (uint32_t s = 0; s < w; s++) {
+            BN_mod_mul_montgomery(pi_m, pi_m, pi_m, mont, ctx);
         }
-        BN_mod_mul_montgomery(pi_m, pi_m, D[d], mont, ctx);
-        BN_free(D[d]);
+        BN_mod_mul_montgomery(pi_m, pi_m, D_acc[d], mont, ctx);
+        BN_free(D_acc[d]);
     }
-    free(D);
+    free(D_acc);
+    free(pow2_mont);
+    free(rem_base);
 
     BN_from_montgomery(pi_out, pi_m, mont, ctx);
 
     BN_free(pi_m);
     BN_free(one_m);
+    BN_free(p2);
+    BN_free(cur_r);
+    BN_free(R256);
     BN_free(step_b);
     BN_free(exp_b);
     BN_free(two);
@@ -483,7 +548,6 @@ static void cmd_step(double budget_seconds) {
     use_ifma = __builtin_cpu_supports("avx512ifma");
 #endif
 
-    /* Calibrate 4-core proving rate (mul/s) over ~0.3s to size dynamic budget */
     int threads = omp_get_max_threads();
     double cal_t0 = now_sec();
     uint64_t cal_ops = 0;
@@ -491,7 +555,7 @@ static void cmd_step(double budget_seconds) {
     {
         BN_CTX *pctx = BN_CTX_new();
         BIGNUM *a = BN_dup(y_mont), *b = BN_dup(y_mont);
-        while (now_sec() - cal_t0 < 0.30) {
+        while (now_sec() - cal_t0 < 0.25) {
             for (int i = 0; i < 2000; i++) BN_mod_mul_montgomery(a, a, b, mont, pctx);
             cal_ops += 2000;
         }
@@ -499,14 +563,13 @@ static void cmd_step(double budget_seconds) {
     }
     double prove_muls_per_sec = cal_ops / (now_sec() - cal_t0);
 
-    /* Pin squaring thread to Core 0 */
     cpu_set_t set0;
     CPU_ZERO(&set0);
     CPU_SET(0, &set0);
     sched_setaffinity(0, sizeof(set0), &set0);
 
     uint64_t T_prev = strtoull(sT, NULL, 10);
-    size_t cap = 32768;
+    size_t cap = 65536;
     BIGNUM **C = malloc(sizeof(BIGNUM *) * cap);
     uint64_t M = 0;
 
@@ -550,7 +613,9 @@ static void cmd_step(double budget_seconds) {
         }
 
         double total_elapsed = now_sec() - job_t0;
-        double est_proof_muls = (double)PIP_DIGITS * ((double)M + 2.0 * (double)PIP_BUCKETS);
+        uint32_t w_est = choose_pip_w(M);
+        uint32_t d_est = (uint32_t)((BLOCK_SIZE + w_est - 1) / w_est);
+        double est_proof_muls = (double)d_est * ((double)M + 2.0 * (double)(1U << w_est));
         double est_proof_sec = (est_proof_muls / prove_muls_per_sec) * 1.15;
         if (total_elapsed + est_proof_sec >= budget_seconds) break;
     }
@@ -568,7 +633,7 @@ static void cmd_step(double budget_seconds) {
     double pr_dt = now_sec() - pr_t0;
     bn_to_hex512(spi, pi);
 
-    printf("Engine: %s | Threads: %d | Steps: %llu (%.2f M/s) | Sqr: %.1fs | Proof: %.1fs\n",
+    printf("Engine: %s | Threads: %d | Steps: %llu (%.2f M/s) | Sqr: %.1fs | Proof: %.2fs\n",
            use_ifma ? "AVX512-IFMA-ZMM" : "OpenSSL-BN-MONT",
            threads, (unsigned long long)T_window, (T_window / sqr_dt) / 1e6, sqr_dt, pr_dt);
 

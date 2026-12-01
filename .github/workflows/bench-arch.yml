@@ -117,7 +117,6 @@ jobs:
               OPENSSL_free(sig_dir);
           #endif
 
-              /* 4-Core OpenMP Proof Scaling Test (144,000 checkpoints x 25,000 steps = 1/10th of 5h40m proof) */
               int threads = omp_get_max_threads();
               const uint64_t M = 144000, B = 25000;
               t0 = now_sec();
@@ -155,9 +154,17 @@ jobs:
 
           echo "=== Runner: ${{ matrix.runner }} ($(uname -m)) ==="
           lscpu | grep -E "Model name|CPU\(s\)|Thread|Core" || true
+          mkdir -p /tmp/mont_objs && cd /tmp/mont_objs
           LIBCRYPTO_A="/usr/lib/$(cc -print-multiarch)/libcrypto.a"
-          if [ -f "$LIBCRYPTO_A" ] && nm -g "$LIBCRYPTO_A" 2>/dev/null | grep -q " T bn_mul_mont"; then
-            cc -O3 -march=native -flto -fopenmp -DUSE_DIRECT_ASM /tmp/bench.c "$LIBCRYPTO_A" -ldl -lpthread -o /tmp/bench
+          if [ -f "$LIBCRYPTO_A" ]; then
+            OBJS=$(ar t "$LIBCRYPTO_A" | grep -E 'mont.*\.o$' || true)
+            if [ -n "$OBJS" ]; then
+              ar x "$LIBCRYPTO_A" $OBJS
+            fi
+          fi
+          if ls /tmp/mont_objs/*.o >/dev/null 2>&1 && \
+             cc -O3 -march=native -flto -fopenmp -DUSE_DIRECT_ASM /tmp/bench.c /tmp/mont_objs/*.o -lcrypto -o /tmp/bench 2>/dev/null; then
+            echo "Linked direct OpenSSL assembly object(s) cleanly"
           else
             cc -O3 -march=native -flto -fopenmp /tmp/bench.c -lcrypto -o /tmp/bench
           fi

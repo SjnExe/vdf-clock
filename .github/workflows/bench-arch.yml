@@ -17,7 +17,7 @@ jobs:
           sudo apt-get install -y -qq libssl-dev zlib1g-dev libzstd-dev
           sudo apt-get install -y -qq libjitterentropy-dev || true
 
-      - name: Compile and run tailored arch kernels + pipelined concurrency test
+      - name: Write tailored benchmark source
         run: |
           cat << 'CEOF' > /tmp/bench_tailored.c
           #define _GNU_SOURCE
@@ -153,7 +153,6 @@ jobs:
                   t[0] = 0;
                   t[LIMBS * 2 - 1] = 0;
 
-                  /* Pass 1: upper-triangle cross products */
                   uint64_t c = 0, a0 = a[0];
                   for (int j = 1; j < LIMBS; j++) {
                       __uint128_t p = (__uint128_t)a0 * a[j] + c;
@@ -166,7 +165,6 @@ jobs:
                       t[i + LIMBS] = addmul_var_adx(t + 2 * i + 1, a + i + 1, a[i], LIMBS - 1 - i);
                   }
 
-                  /* Pass 2: double cross products + add diagonal squares */
                   uint64_t cd = 0, ca = 0;
                   for (int i = 0; i < LIMBS; i++) {
                       uint64_t v0 = t[2 * i], d0 = (v0 << 1) | cd; cd = v0 >> 63;
@@ -179,7 +177,6 @@ jobs:
                       ca = (uint64_t)(s1 >> 64);
                   }
 
-                  /* Pass 3: 32-limb unrolled ADX Montgomery reduction */
                   uint64_t carry_hi = 0;
                   for (int i = 0; i < LIMBS; i++) {
                       uint64_t m = t[i] * inv;
@@ -343,8 +340,7 @@ jobs:
 
           static inline uint64_t addmul_var_arm64(uint64_t *dst, const uint64_t *src, uint64_t m, int n) {
               uint64_t c = 0;
-              int rem = n & 1;
-              if (rem) {
+              if (n & 1) {
                   __uint128_t p = (__uint128_t)m * src[0] + dst[0];
                   dst[0] = (uint64_t)p;
                   c = (uint64_t)(p >> 64);
@@ -399,7 +395,6 @@ jobs:
                       t[i + LIMBS] = addmul_var_arm64(t + 2 * i + 1, a + i + 1, a[i], LIMBS - 1 - i);
                   }
 
-                  /* Fused double + diagonal squares */
                   const uint64_t *ap = a;
                   uint64_t *tp = t;
                   uint64_t cnt = LIMBS, cd = 0, ncd, ai, x0, x1, lo, hi;
@@ -474,7 +469,6 @@ jobs:
               uint64_t iters;
               double t0, dt;
 
-              /* [1] OpenSSL BN_MONT wrapper */
               for (uint64_t i = 0; i < VERIFY; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
               BN_from_montgomery(bnChk, bnX, mont, ctx);
               char *sig_ref = BN_bn2hex(bnChk);
@@ -488,7 +482,6 @@ jobs:
                      (iters / dt) / 1e6, (dt * 1e9) / iters, sig_ref);
 
           #ifdef USE_DIRECT_ASM
-              /* [2] OpenSSL Direct bn_mul_mont ASM (zero C wrapper overhead) */
               BN_ULONG da[LIMBS] __attribute__((aligned(64)));
               BN_ULONG db[LIMBS] __attribute__((aligned(64)));
               memcpy(da, init_m, sizeof(da));
@@ -536,11 +529,10 @@ jobs:
 
               if (__builtin_cpu_supports("avx512ifma")) {
                   BIGNUM *bnR52 = BN_new(), *bnR52inv = BN_new(), *bnX52 = BN_new();
-                  BN_set_bit(bnR52, 2080);
-                  BN_mod_inverse(bnR52inv, bnR52, bnN, ctx);
-                  BN_mod_mul(bnX52, bnX, bnN, bnN, ctx); // unused
                   BIGNUM *bnOrigX = NULL;
                   BN_hex2bn(&bnOrigX, X_HEX);
+                  BN_set_bit(bnR52, 2080);
+                  BN_mod_inverse(bnR52inv, bnR52, bnN, ctx);
                   BN_mod_mul(bnX52, bnOrigX, bnR52, bnN, ctx);
 
                   uint64_t rawN[34] = {0}, rawX[34] = {0};
@@ -602,7 +594,6 @@ jobs:
               OPENSSL_free(sig_arm);
           #endif
 
-              /* [P] Pipelined Interference Test: Core 0 squaring while other cores prove */
               atomic_int stop_bg = 0;
               double solo_rate = 0, pipe_rate = 0;
               #pragma omp parallel num_threads(4)
@@ -657,7 +648,11 @@ jobs:
           }
           CEOF
 
-          echo "=== Runner: ${{ matrix.runner }} ($(uname -m)) ==="
+      - name: Compile and run tailored arch kernels
+        env:
+          RUNNER_NAME: ${{ matrix.runner }}
+        run: |
+          echo "=== Runner: $RUNNER_NAME ($(uname -m)) ==="
           lscpu | grep -E "Model name|CPU\(s\)|Thread|Core" || true
           MULTIARCH=$(cc -print-multiarch)
           LIBCRYPTO_A="/usr/lib/$MULTIARCH/libcrypto.a"

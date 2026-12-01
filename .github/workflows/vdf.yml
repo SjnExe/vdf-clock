@@ -15,26 +15,51 @@ concurrency:
 
 jobs:
   advance:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 358
     steps:
-      - uses: actions/checkout@v7
+      - name: Prefer AVX-512 IFMA silicon (re-roll up to 2x if Zen 3 assigned)
+        id: silicon
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          CPU_MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
+          HAS_IFMA=$(grep -m1 -o 'avx512ifma' /proc/cpuinfo || true)
+          echo "CPU: $CPU_MODEL | AVX-512 IFMA: ${HAS_IFMA:-no} | Attempt: ${{ github.run_attempt }}"
+          if [ -z "$HAS_IFMA" ] && [ "${{ github.run_attempt }}" -lt 3 ]; then
+            echo "Non-IFMA runner detected; re-triggering workflow to roll Zen 4/5 or Granite Rapids..."
+            gh workflow run vdf.yml
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - if: steps.silicon.outputs.skip != 'true'
+        uses: actions/checkout@v7
 
       - name: Compile VDF engine
-        run: cc -O3 -march=native vdf.c -lcrypto -o vdf
+        if: steps.silicon.outputs.skip != 'true'
+        run: |
+          if [ ! -f /usr/include/openssl/bn.h ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
+          fi
+          cc -O3 -march=native -flto -fopenmp vdf.c -lcrypto -o vdf
 
       - name: Initialize genesis if missing
+        if: steps.silicon.outputs.skip != 'true'
         run: |
           if [ ! -f genesis.json ]; then
             ./vdf init "${{ github.repository }}:vdf-genesis-v1"
           fi
 
-      - name: Advance VDF by 5 hours and generate proof
+      - name: Advance VDF (dynamic 5h53m budget) and verify proof
+        if: steps.silicon.outputs.skip != 'true'
         run: |
-          ./vdf step 18000
-          ./vdf verify
+          ./vdf step 21180 | tee -a "$GITHUB_STEP_SUMMARY"
+          ./vdf verify | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Commit state and epoch record
+        if: steps.silicon.outputs.skip != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -43,7 +68,7 @@ jobs:
           git push
 
       - name: Chain next 6h run
-        if: always()
+        if: always() && steps.silicon.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run vdf.yml

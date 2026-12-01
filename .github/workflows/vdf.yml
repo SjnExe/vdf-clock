@@ -2,6 +2,11 @@ name: Continuous VDF Clock
 
 on:
   workflow_dispatch:
+    inputs:
+      attempt:
+        description: 'Silicon roll attempt (1-3)'
+        required: false
+        default: '1'
   schedule:
     - cron: '17 */6 * * *'
 
@@ -22,17 +27,28 @@ jobs:
         id: silicon
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ATTEMPT: ${{ github.event.inputs.attempt || '1' }}
         run: |
           CPU_MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
           HAS_IFMA=$(grep -m1 -o 'avx512ifma' /proc/cpuinfo || true)
-          echo "CPU: $CPU_MODEL | AVX-512 IFMA: ${HAS_IFMA:-no} | Attempt: ${{ github.run_attempt }}"
-          if [ -z "$HAS_IFMA" ] && [ "${{ github.run_attempt }}" -lt 3 ]; then
-            echo "Non-IFMA runner detected; re-triggering workflow to roll Zen 4/5 or Granite Rapids..."
-            gh workflow run vdf.yml
+          echo "CPU: $CPU_MODEL | AVX-512 IFMA: ${HAS_IFMA:-no} | Attempt: $ATTEMPT"
+          if [ -z "$HAS_IFMA" ] && [ "$ATTEMPT" -lt 3 ]; then
+            NEXT_ATTEMPT=$((ATTEMPT + 1))
+            echo "Non-IFMA runner detected; re-triggering attempt $NEXT_ATTEMPT..."
+            gh workflow run vdf.yml -R "${{ github.repository }}" -f attempt="$NEXT_ATTEMPT"
             echo "skip=true" >> "$GITHUB_OUTPUT"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Prune completed workflow history
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs?per_page=50" \
+            --jq ".workflow_runs[] | select(.id != ${{ github.run_id }} and .status == \"completed\") | .id" | \
+            xargs -r -n1 -I{} gh api -X DELETE "repos/${{ github.repository }}/actions/runs/{}" || true
 
       - if: steps.silicon.outputs.skip != 'true'
         uses: actions/checkout@v7
@@ -71,4 +87,4 @@ jobs:
         if: success() && steps.silicon.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh workflow run vdf.yml
+        run: gh workflow run vdf.yml -R "${{ github.repository }}" -f attempt=1

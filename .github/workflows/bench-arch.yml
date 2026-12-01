@@ -1,4 +1,4 @@
-name: Architecture Benchmark (x86_64 vs ARM64)
+name: Architecture Matrix Benchmark (All Combinations)
 
 on:
   workflow_dispatch:
@@ -11,15 +11,14 @@ jobs:
         runner: [ubuntu-26.04, ubuntu-26.04-arm]
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Ensure OpenSSL and GMP headers
+      - name: Install compilers and math headers
         run: |
-          if [ ! -f /usr/include/openssl/bn.h ] || [ ! -f /usr/include/gmp.h ]; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev libgmp-dev
-          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libssl-dev libgmp-dev clang libomp-dev
 
-      - name: Compile and run 2048-bit VDF + 4-core OpenMP benchmark
+      - name: Run full architecture & compiler matrix
         run: |
-          cat << 'CEOF' > /tmp/bench.c
+          cat << 'CEOF' > /tmp/bench_matrix.c
           #include <gmp.h>
           #include <omp.h>
           #include <openssl/bn.h>
@@ -28,6 +27,14 @@ jobs:
           #include <stdlib.h>
           #include <string.h>
           #include <time.h>
+
+          #if defined(__x86_64__)
+          #include <immintrin.h>
+          #endif
+
+          #define LIMBS64 32
+          #define LIMBS52 40
+          #define MASK52 0x000fffffffffffffULL
 
           static const char *N_HEX =
               "c90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22"
@@ -57,22 +64,287 @@ jobs:
               return ~inv + 1;
           }
 
-          static inline void gmp_mont_sqr(mp_limb_t *xp, const mp_limb_t *np, mp_limb_t inv) {
+          /* --- Engine A: Pure C 32-limb CIOS (tests compiler ADX/ARM64 codegen) --- */
+          static inline void c_cios_sqr(uint64_t a[LIMBS64], const uint64_t N[LIMBS64], uint64_t inv) {
+              uint64_t t[LIMBS64 + 2] = {0};
+              for (int i = 0; i < LIMBS64; i++) {
+                  uint64_t c = 0, ai = a[i];
+                  for (int j = 0; j < LIMBS64; j++) {
+                      __uint128_t p = (__uint128_t)ai * a[j] + t[j] + c;
+                      t[j] = (uint64_t)p; c = (uint64_t)(p >> 64);
+                  }
+                  __uint128_t s = (__uint128_t)t[LIMBS64] + c;
+                  t[LIMBS64] = (uint64_t)s; t[LIMBS64 + 1] = (uint64_t)(s >> 64);
+
+                  uint64_t m = t[0] * inv;
+                  __uint128_t p0 = (__uint128_t)m * N[0] + t[0];
+                  c = (uint64_t)(p0 >> 64);
+                  for (int j = 1; j < LIMBS64; j++) {
+                      __uint128_t p = (__uint128_t)m * N[j] + t[j] + c;
+                      t[j - 1] = (uint64_t)p; c = (uint64_t)(p >> 64);
+                  }
+                  s = (__uint128_t)t[LIMBS64] + c;
+                  t[LIMBS64 - 1] = (uint64_t)s;
+                  t[LIMBS64] = t[LIMBS64 + 1] + (uint64_t)(s >> 64);
+              }
+              int ge = (t[LIMBS64] != 0);
+              if (!ge) {
+                  for (int i = LIMBS64 - 1; i >= 0; i--) {
+                      if (t[i] != N[i]) { ge = (t[i] > N[i]); break; }
+                      if (i == 0) ge = 1;
+                  }
+              }
+              if (ge) {
+                  uint64_t bw = 0;
+                  for (int i = 0; i < LIMBS64; i++) {
+                      __uint128_t d = (__uint128_t)t[i] - N[i] - bw;
+                      a[i] = (uint64_t)d; bw = (d >> 127) & 1;
+                  }
+              } else {
+                  memcpy(a, t, LIMBS64 * sizeof(uint64_t));
+              }
+          }
+
+          /* --- Engine B: GMP mpn_sqr + mpn_addmul_1 --- */
+          static inline void gmp_addmul_sqr(mp_limb_t *xp, const mp_limb_t *np, mp_limb_t inv) {
               mp_limb_t prod[65];
               prod[64] = 0;
-              mpn_sqr(prod, xp, 32);
-              for (int i = 0; i < 32; i++) {
+              mpn_sqr(prod, xp, LIMBS64);
+              for (int i = 0; i < LIMBS64; i++) {
                   mp_limb_t m = prod[i] * inv;
-                  mp_limb_t c = mpn_addmul_1(prod + i, np, 32, m);
-                  mpn_add_1(prod + i + 32, prod + i + 32, 33 - i, c);
+                  mp_limb_t c = mpn_addmul_1(prod + i, np, LIMBS64, m);
+                  mpn_add_1(prod + i + LIMBS64, prod + i + LIMBS64, LIMBS64 + 1 - i, c);
               }
-              if (prod[64] || mpn_cmp(prod + 32, np, 32) >= 0)
-                  mpn_sub_n(xp, prod + 32, np, 32);
+              if (prod[64] || mpn_cmp(prod + LIMBS64, np, LIMBS64) >= 0)
+                  mpn_sub_n(xp, prod + LIMBS64, np, LIMBS64);
               else
-                  mpn_copyi(xp, prod + 32, 32);
+                  mpn_copyi(xp, prod + LIMBS64, LIMBS64);
+          }
+
+          /* --- Engine C: GMP Karatsuba Block-REDC (mpn_sqr + 2x mpn_mul_n) --- */
+          static inline void gmp_block_redc_sqr(mp_limb_t *xp, const mp_limb_t *np, const mp_limb_t *nprime) {
+              mp_limb_t prod[64], m_full[64], mn[64];
+              mpn_sqr(prod, xp, LIMBS64);
+              mpn_mul_n(m_full, prod, nprime, LIMBS64);
+              mpn_mul_n(mn, m_full, np, LIMBS64);
+              mp_limb_t cy = mpn_add_n(prod, prod, mn, 64);
+              if (cy || mpn_cmp(prod + LIMBS64, np, LIMBS64) >= 0)
+                  mpn_sub_n(xp, prod + LIMBS64, np, LIMBS64);
+              else
+                  mpn_copyi(xp, prod + LIMBS64, LIMBS64);
+          }
+
+          /* --- Engine D & E: x86_64 AVX-512 IFMA (5-ZMM Radix-2^52 CIOS & SOS) --- */
+          #if defined(__x86_64__) && defined(__AVX512IFMA__)
+          static void mpz_to_r52(uint64_t out[48], const mpz_t z) {
+              uint64_t w[34] = {0};
+              mpn_copyi(w, mpz_limbs_read(z), mpz_size(z));
+              memset(out, 0, 48 * sizeof(uint64_t));
+              for (int i = 0; i < LIMBS52; i++) {
+                  int bit = i * 52, idx = bit >> 6, sh = bit & 63;
+                  uint64_t v = w[idx] >> sh;
+                  if (sh > 12) v |= w[idx + 1] << (64 - sh);
+                  out[i] = v & MASK52;
+              }
+          }
+
+          static void r52_to_mpz(mpz_t z, const uint64_t in[48]) {
+              uint64_t w[34] = {0};
+              for (int i = 0; i < LIMBS52; i++) {
+                  int bit = i * 52, idx = bit >> 6, sh = bit & 63;
+                  w[idx] |= in[i] << sh;
+                  if (sh > 12) w[idx + 1] |= in[i] >> (64 - sh);
+              }
+              mpz_import(z, 34, -1, sizeof(uint64_t), 0, 0, w);
+          }
+
+          static inline void avx512_ifma_cios_sqr(uint64_t a[48], const uint64_t N[48], uint64_t inv52) {
+              __m512i a0 = _mm512_load_si512(a + 0);
+              __m512i a1 = _mm512_load_si512(a + 8);
+              __m512i a2 = _mm512_load_si512(a + 16);
+              __m512i a3 = _mm512_load_si512(a + 24);
+              __m512i a4 = _mm512_load_si512(a + 32);
+
+              __m512i n0 = _mm512_load_si512(N + 0);
+              __m512i n1 = _mm512_load_si512(N + 8);
+              __m512i n2 = _mm512_load_si512(N + 16);
+              __m512i n3 = _mm512_load_si512(N + 24);
+              __m512i n4 = _mm512_load_si512(N + 32);
+
+              __m512i t0 = _mm512_setzero_si512();
+              __m512i t1 = _mm512_setzero_si512();
+              __m512i t2 = _mm512_setzero_si512();
+              __m512i t3 = _mm512_setzero_si512();
+              __m512i t4 = _mm512_setzero_si512();
+              __m512i zero = _mm512_setzero_si512();
+              uint64_t a_low = a[0];
+
+              for (int i = 0; i < LIMBS52; i++) {
+                  uint64_t ai = a[i];
+                  uint64_t t_low = (uint64_t)_mm_cvtsi128_si64(_mm512_castsi512_si128(t0));
+                  uint64_t m = ((t_low + ai * a_low) * inv52) & MASK52;
+                  __m512i vai = _mm512_set1_epi64((long long)ai);
+                  __m512i vm = _mm512_set1_epi64((long long)m);
+
+                  t0 = _mm512_madd52lo_epu64(t0, vai, a0);
+                  t1 = _mm512_madd52lo_epu64(t1, vai, a1);
+                  t2 = _mm512_madd52lo_epu64(t2, vai, a2);
+                  t3 = _mm512_madd52lo_epu64(t3, vai, a3);
+                  t4 = _mm512_madd52lo_epu64(t4, vai, a4);
+
+                  t0 = _mm512_madd52lo_epu64(t0, vm, n0);
+                  t1 = _mm512_madd52lo_epu64(t1, vm, n1);
+                  t2 = _mm512_madd52lo_epu64(t2, vm, n2);
+                  t3 = _mm512_madd52lo_epu64(t3, vm, n3);
+                  t4 = _mm512_madd52lo_epu64(t4, vm, n4);
+
+                  uint64_t carry = (uint64_t)_mm_cvtsi128_si64(_mm512_castsi512_si128(t0)) >> 52;
+                  t0 = _mm512_alignr_epi64(t1, t0, 1);
+                  t1 = _mm512_alignr_epi64(t2, t1, 1);
+                  t2 = _mm512_alignr_epi64(t3, t2, 1);
+                  t3 = _mm512_alignr_epi64(t4, t3, 1);
+                  t4 = _mm512_alignr_epi64(zero, t4, 1);
+
+                  t0 = _mm512_add_epi64(t0, _mm512_zextsi128_si512(_mm_cvtsi64_si128((long long)carry)));
+
+                  t0 = _mm512_madd52hi_epu64(t0, vai, a0);
+                  t1 = _mm512_madd52hi_epu64(t1, vai, a1);
+                  t2 = _mm512_madd52hi_epu64(t2, vai, a2);
+                  t3 = _mm512_madd52hi_epu64(t3, vai, a3);
+                  t4 = _mm512_madd52hi_epu64(t4, vai, a4);
+
+                  t0 = _mm512_madd52hi_epu64(t0, vm, n0);
+                  t1 = _mm512_madd52hi_epu64(t1, vm, n1);
+                  t2 = _mm512_madd52hi_epu64(t2, vm, n2);
+                  t3 = _mm512_madd52hi_epu64(t3, vm, n3);
+                  t4 = _mm512_madd52hi_epu64(t4, vm, n4);
+              }
+
+              uint64_t tmp[40] __attribute__((aligned(64)));
+              _mm512_store_si512(tmp + 0, t0);
+              _mm512_store_si512(tmp + 8, t1);
+              _mm512_store_si512(tmp + 16, t2);
+              _mm512_store_si512(tmp + 24, t3);
+              _mm512_store_si512(tmp + 32, t4);
+
+              uint64_t c = 0;
+              for (int j = 0; j < LIMBS52; j++) {
+                  uint64_t v = tmp[j] + c;
+                  a[j] = v & MASK52;
+                  c = v >> 52;
+              }
+          }
+
+          static inline void avx512_ifma_sos_sqr(uint64_t a[48], const uint64_t N[48], uint64_t inv52) {
+              uint64_t Plo[88] __attribute__((aligned(64))) = {0};
+              uint64_t Phi[88] __attribute__((aligned(64))) = {0};
+
+              for (int i = 0; i < LIMBS52 - 1; i++) {
+                  __m512i vai = _mm512_set1_epi64((long long)a[i]);
+                  for (int j = i + 1; j < LIMBS52; j += 8) {
+                      __m512i vj = _mm512_loadu_si512(a + j);
+                      __m512i vlo = _mm512_loadu_si512(Plo + i + j);
+                      __m512i vhi = _mm512_loadu_si512(Phi + i + j);
+                      vlo = _mm512_madd52lo_epu64(vlo, vai, vj);
+                      vhi = _mm512_madd52hi_epu64(vhi, vai, vj);
+                      _mm512_storeu_si512(Plo + i + j, vlo);
+                      _mm512_storeu_si512(Phi + i + j, vhi);
+                  }
+              }
+
+              for (int k = 0; k < 80; k += 8) {
+                  __m512i vlo = _mm512_load_si512(Plo + k);
+                  __m512i vhi = _mm512_load_si512(Phi + k);
+                  _mm512_store_si512(Plo + k, _mm512_add_epi64(vlo, vlo));
+                  _mm512_store_si512(Phi + k, _mm512_add_epi64(vhi, vhi));
+              }
+
+              for (int i = 0; i < LIMBS52; i++) {
+                  __uint128_t sq = (__uint128_t)a[i] * a[i];
+                  Plo[2 * i] += (uint64_t)sq & MASK52;
+                  Phi[2 * i] += (uint64_t)(sq >> 52);
+              }
+
+              uint64_t P[80] __attribute__((aligned(64)));
+              P[0] = Plo[0];
+              for (int k = 1; k < 80; k++) P[k] = Plo[k] + Phi[k - 1];
+
+              __m512i n0 = _mm512_load_si512(N + 0);
+              __m512i n1 = _mm512_load_si512(N + 8);
+              __m512i n2 = _mm512_load_si512(N + 16);
+              __m512i n3 = _mm512_load_si512(N + 24);
+              __m512i n4 = _mm512_load_si512(N + 32);
+
+              __m512i t0 = _mm512_load_si512(P + 0);
+              __m512i t1 = _mm512_load_si512(P + 8);
+              __m512i t2 = _mm512_load_si512(P + 16);
+              __m512i t3 = _mm512_load_si512(P + 24);
+              __m512i t4 = _mm512_load_si512(P + 32);
+
+              for (int i = 0; i < LIMBS52; i++) {
+                  uint64_t t_low = (uint64_t)_mm_cvtsi128_si64(_mm512_castsi512_si128(t0));
+                  uint64_t m = (t_low * inv52) & MASK52;
+                  __m512i vm = _mm512_set1_epi64((long long)m);
+
+                  t0 = _mm512_madd52lo_epu64(t0, vm, n0);
+                  t1 = _mm512_madd52lo_epu64(t1, vm, n1);
+                  t2 = _mm512_madd52lo_epu64(t2, vm, n2);
+                  t3 = _mm512_madd52lo_epu64(t3, vm, n3);
+                  t4 = _mm512_madd52lo_epu64(t4, vm, n4);
+
+                  uint64_t carry = (uint64_t)_mm_cvtsi128_si64(_mm512_castsi512_si128(t0)) >> 52;
+                  __m512i vin = _mm512_zextsi128_si512(_mm_cvtsi64_si128((long long)P[40 + i]));
+                  t0 = _mm512_alignr_epi64(t1, t0, 1);
+                  t1 = _mm512_alignr_epi64(t2, t1, 1);
+                  t2 = _mm512_alignr_epi64(t3, t2, 1);
+                  t3 = _mm512_alignr_epi64(t4, t3, 1);
+                  t4 = _mm512_alignr_epi64(vin, t4, 1);
+
+                  t0 = _mm512_add_epi64(t0, _mm512_zextsi128_si512(_mm_cvtsi64_si128((long long)carry)));
+
+                  t0 = _mm512_madd52hi_epu64(t0, vm, n0);
+                  t1 = _mm512_madd52hi_epu64(t1, vm, n1);
+                  t2 = _mm512_madd52hi_epu64(t2, vm, n2);
+                  t3 = _mm512_madd52hi_epu64(t3, vm, n3);
+                  t4 = _mm512_madd52hi_epu64(t4, vm, n4);
+              }
+
+              uint64_t tmp[40] __attribute__((aligned(64)));
+              _mm512_store_si512(tmp + 0, t0);
+              _mm512_store_si512(tmp + 8, t1);
+              _mm512_store_si512(tmp + 16, t2);
+              _mm512_store_si512(tmp + 24, t3);
+              _mm512_store_si512(tmp + 32, t4);
+
+              uint64_t c = 0;
+              for (int j = 0; j < LIMBS52; j++) {
+                  uint64_t v = tmp[j] + c;
+                  a[j] = v & MASK52;
+                  c = v >> 52;
+              }
+          }
+          #endif
+
+          static void mpz_to_hex512(char out[513], const mpz_t z) {
+              char *raw = mpz_get_str(NULL, 16, z);
+              size_t len = strlen(raw);
+              memset(out, '0', 512);
+              if (len <= 512) memcpy(out + (512 - len), raw, len);
+              for (int i = 0; i < 512; i++) if (out[i] >= 'a' && out[i] <= 'f') out[i] -= 32;
+              out[512] = 0;
+              free(raw);
           }
 
           int main(void) {
+              mpz_t gN, gX, R64, R64inv, Nprime, tmp;
+              mpz_init_set_str(gN, N_HEX, 16);
+              mpz_init_set_str(gX, X_HEX, 16);
+              mpz_init(R64); mpz_init(R64inv); mpz_init(Nprime); mpz_init(tmp);
+              mpz_setbit(R64, 2048);
+              mpz_invert(R64inv, R64, gN);
+              mpz_invert(Nprime, gN, R64);
+              mpz_sub(Nprime, R64, Nprime);
+
               BIGNUM *bnN = NULL, *bnX = NULL, *bnChk = BN_new();
               BN_hex2bn(&bnN, N_HEX);
               BN_hex2bn(&bnX, X_HEX);
@@ -81,92 +353,178 @@ jobs:
               BN_MONT_CTX_set(mont, bnN, ctx);
               BN_to_montgomery(bnX, bnX, mont, ctx);
 
-              BN_ULONG np[32] __attribute__((aligned(64))) = {0};
-              BN_ULONG init_m[32] __attribute__((aligned(64))) = {0};
+              uint64_t np[LIMBS64] __attribute__((aligned(64))) = {0};
+              uint64_t nprime_p[LIMBS64] __attribute__((aligned(64))) = {0};
+              uint64_t init_m[LIMBS64] __attribute__((aligned(64))) = {0};
               BN_bn2lebinpad(bnN, (unsigned char *)np, 256);
               BN_bn2lebinpad(bnX, (unsigned char *)init_m, 256);
-              BN_ULONG inv = mont_inv64(np[0]);
+              mpn_copyi(nprime_p, mpz_limbs_read(Nprime), mpz_size(Nprime));
+              uint64_t inv64 = mont_inv64(np[0]);
 
-              for (int i = 0; i < 10000; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
+              const uint64_t VERIFY = 10000ULL;
+              uint64_t iters;
+              double t0, dt;
+
+              /* 1. OpenSSL BN_MONT */
+              for (uint64_t i = 0; i < VERIFY; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
               BN_from_montgomery(bnChk, bnX, mont, ctx);
-              char *sig_ssl = BN_bn2hex(bnChk);
+              char *sig_ref = BN_bn2hex(bnChk);
 
-              uint64_t iters = 0;
-              double t0 = now_sec(), dt = 0;
-              while ((dt = now_sec() - t0) < 2.5) {
+              iters = 0; t0 = now_sec();
+              while ((dt = now_sec() - t0) < 1.5) {
                   for (int i = 0; i < 10000; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
                   iters += 10000;
               }
-              double rate_ssl = iters / dt;
-              printf("1) OpenSSL BN_MONT ASM    : %.2f M ops/s (%.1f ns/step) | 5h45m: %.2e steps | sig=%.16s\n",
-                     rate_ssl / 1e6, (dt * 1e9) / iters, rate_ssl * 20700.0, sig_ssl);
+              printf("  [1] OpenSSL BN_MONT ASM    : %5.2f M ops/s (%6.1f ns) | sig=%.16s (REF)\n",
+                     (iters / dt) / 1e6, (dt * 1e9) / iters, sig_ref);
 
-              mp_limb_t gx[32] __attribute__((aligned(64)));
-              memcpy(gx, init_m, sizeof(gx));
-              for (int i = 0; i < 10000; i++) gmp_mont_sqr(gx, np, inv);
-              BN_lebin2bn((const unsigned char *)gx, 256, bnChk);
-              BN_from_montgomery(bnChk, bnChk, mont, ctx);
-              char *sig_gmp = BN_bn2hex(bnChk);
-
+              /* 2. OpenSSL BN_mod_sqr (non-Montgomery) */
+              BIGNUM *bnSq = NULL;
+              BN_hex2bn(&bnSq, X_HEX);
+              for (uint64_t i = 0; i < VERIFY; i++) BN_mod_sqr(bnSq, bnSq, bnN, ctx);
+              char *sig_sq = BN_bn2hex(bnSq);
               iters = 0; t0 = now_sec();
-              while ((dt = now_sec() - t0) < 2.5) {
-                  for (int i = 0; i < 10000; i++) gmp_mont_sqr(gx, np, inv);
+              while ((dt = now_sec() - t0) < 1.5) {
+                  for (int i = 0; i < 10000; i++) BN_mod_sqr(bnSq, bnSq, bnN, ctx);
                   iters += 10000;
               }
-              double rate_gmp = iters / dt;
-              printf("2) GMP mpn_sqr+addmul ASM : %.2f M ops/s (%.1f ns/step) | 5h45m: %.2e steps | sig=%.16s (%s)\n",
-                     rate_gmp / 1e6, (dt * 1e9) / iters, rate_gmp * 20700.0, sig_gmp,
-                     strcmp(sig_ssl, sig_gmp) == 0 ? "MATCH" : "MISMATCH");
+              printf("  [2] OpenSSL BN_mod_sqr     : %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
+                     (iters / dt) / 1e6, (dt * 1e9) / iters, sig_sq, !strcmp(sig_ref, sig_sq) ? "MATCH" : "MISMATCH");
+              OPENSSL_free(sig_sq); BN_free(bnSq);
 
-              /* 4-Core OpenMP Prover (WIN_BITS=10, stack uint64_t[4], 1/100th of 5h45m) */
+              /* 3. Pure C 32-limb CIOS */
+              uint64_t cx[LIMBS64] __attribute__((aligned(64)));
+              memcpy(cx, init_m, sizeof(cx));
+              for (uint64_t i = 0; i < VERIFY; i++) c_cios_sqr(cx, np, inv64);
+              mpz_import(tmp, LIMBS64, -1, sizeof(uint64_t), 0, 0, cx);
+              mpz_mul(tmp, tmp, R64inv); mpz_mod(tmp, tmp, gN);
+              char sig_buf[513]; mpz_to_hex512(sig_buf, tmp);
+              iters = 0; t0 = now_sec();
+              while ((dt = now_sec() - t0) < 1.5) {
+                  for (int i = 0; i < 10000; i++) c_cios_sqr(cx, np, inv64);
+                  iters += 10000;
+              }
+              printf("  [3] Pure C 32-limb CIOS    : %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
+                     (iters / dt) / 1e6, (dt * 1e9) / iters, sig_buf, !strcmp(sig_ref, sig_buf) ? "MATCH" : "MISMATCH");
+
+              /* 4. GMP mpn_sqr + addmul_1 */
+              mp_limb_t gx[LIMBS64] __attribute__((aligned(64)));
+              memcpy(gx, init_m, sizeof(gx));
+              for (uint64_t i = 0; i < VERIFY; i++) gmp_addmul_sqr(gx, np, inv64);
+              mpz_import(tmp, LIMBS64, -1, sizeof(mp_limb_t), 0, 0, gx);
+              mpz_mul(tmp, tmp, R64inv); mpz_mod(tmp, tmp, gN);
+              mpz_to_hex512(sig_buf, tmp);
+              iters = 0; t0 = now_sec();
+              while ((dt = now_sec() - t0) < 1.5) {
+                  for (int i = 0; i < 10000; i++) gmp_addmul_sqr(gx, np, inv64);
+                  iters += 10000;
+              }
+              printf("  [4] GMP mpn_sqr+addmul_1   : %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
+                     (iters / dt) / 1e6, (dt * 1e9) / iters, sig_buf, !strcmp(sig_ref, sig_buf) ? "MATCH" : "MISMATCH");
+
+              /* 5. GMP Karatsuba Block-REDC */
+              memcpy(gx, init_m, sizeof(gx));
+              for (uint64_t i = 0; i < VERIFY; i++) gmp_block_redc_sqr(gx, np, nprime_p);
+              mpz_import(tmp, LIMBS64, -1, sizeof(mp_limb_t), 0, 0, gx);
+              mpz_mul(tmp, tmp, R64inv); mpz_mod(tmp, tmp, gN);
+              mpz_to_hex512(sig_buf, tmp);
+              iters = 0; t0 = now_sec();
+              while ((dt = now_sec() - t0) < 1.5) {
+                  for (int i = 0; i < 10000; i++) gmp_block_redc_sqr(gx, np, nprime_p);
+                  iters += 10000;
+              }
+              printf("  [5] GMP Karatsuba BlockREDC: %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
+                     (iters / dt) / 1e6, (dt * 1e9) / iters, sig_buf, !strcmp(sig_ref, sig_buf) ? "MATCH" : "MISMATCH");
+
+          #if defined(__x86_64__) && defined(__AVX512IFMA__)
+              mpz_t R52, R52inv;
+              mpz_init(R52); mpz_init(R52inv);
+              mpz_setbit(R52, 2080);
+              mpz_invert(R52inv, R52, gN);
+
+              uint64_t N52[48] __attribute__((aligned(64)));
+              uint64_t X52_init[48] __attribute__((aligned(64)));
+              mpz_to_r52(N52, gN);
+              mpz_mul(tmp, gX, R52); mpz_mod(tmp, tmp, gN);
+              mpz_to_r52(X52_init, tmp);
+              uint64_t inv52 = mont_inv64(N52[0]) & MASK52;
+
+              /* 6. AVX-512 IFMA CIOS */
+              uint64_t ax1[48] __attribute__((aligned(64)));
+              memcpy(ax1, X52_init, sizeof(ax1));
+              for (uint64_t i = 0; i < VERIFY; i++) avx512_ifma_cios_sqr(ax1, N52, inv52);
+              r52_to_mpz(tmp, ax1);
+              mpz_mul(tmp, tmp, R52inv); mpz_mod(tmp, tmp, gN);
+              mpz_to_hex512(sig_buf, tmp);
+              iters = 0; t0 = now_sec();
+              while ((dt = now_sec() - t0) < 1.5) {
+                  for (int i = 0; i < 10000; i++) avx512_ifma_cios_sqr(ax1, N52, inv52);
+                  iters += 10000;
+              }
+              printf("  [6] AVX-512 IFMA 5-ZMM CIOS: %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
+                     (iters / dt) / 1e6, (dt * 1e9) / iters, sig_buf, !strcmp(sig_ref, sig_buf) ? "MATCH" : "MISMATCH");
+
+              /* 7. AVX-512 IFMA SOS (Squaring-Symmetry) */
+              uint64_t ax2[48] __attribute__((aligned(64)));
+              memcpy(ax2, X52_init, sizeof(ax2));
+              for (uint64_t i = 0; i < VERIFY; i++) avx512_ifma_sos_sqr(ax2, N52, inv52);
+              r52_to_mpz(tmp, ax2);
+              mpz_mul(tmp, tmp, R52inv); mpz_mod(tmp, tmp, gN);
+              mpz_to_hex512(sig_buf, tmp);
+              iters = 0; t0 = now_sec();
+              while ((dt = now_sec() - t0) < 1.5) {
+                  for (int i = 0; i < 10000; i++) avx512_ifma_sos_sqr(ax2, N52, inv52);
+                  iters += 10000;
+              }
+              printf("  [7] AVX-512 IFMA 5-ZMM SOS : %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
+                     (iters / dt) / 1e6, (dt * 1e9) / iters, sig_buf, !strcmp(sig_ref, sig_buf) ? "MATCH" : "MISMATCH");
+              mpz_clears(R52, R52inv, NULL);
+          #endif
+
+              /* 8. Real 4-Core Pippenger Bucket Prover (k=16, 1/100th scale of T=2.6e10) */
               int threads = omp_get_max_threads();
-              const uint64_t M = 108000, B = 2500, WIN = 10;
+              const int SCALE = 100;
+              const uint64_t M_SIM = 1000000ULL;
+              const int L_SIM = 16; /* 16 * 100 = 1600 digits => B = 25,600 => T = 2.56e10 */
               t0 = now_sec();
               #pragma omp parallel
               {
                   BN_CTX *pctx = BN_CTX_new();
                   BIGNUM *acc = BN_dup(bnX);
-                  BIGNUM *w = BN_dup(bnX);
-                  uint64_t rem[10][4];
-                  for (int k = 0; k < 10; k++) {
-                      rem[k][0] = 0x123456789abcdef1ULL + (uint64_t)k;
-                      rem[k][1] = 0xfedcba9876543213ULL;
-                      rem[k][2] = 0x1111222233334444ULL;
-                      rem[k][3] = 0x7999aaaabbbbccccULL;
-                  }
-                  const uint64_t l3 = 0x8000000000000005ULL;
+                  BIGNUM *elem = BN_dup(bnX);
                   #pragma omp for schedule(static)
-                  for (uint64_t g = 0; g < M / WIN; g++) {
-                      for (uint64_t s = 0; s < B; s++) {
+                  for (int d = 0; d < L_SIM; d++) {
+                      /* M_SIM bucket muls + 2*65536 reduction muls + 16 squarings */
+                      uint64_t muls = M_SIM + 131072ULL;
+                      for (uint64_t m = 0; m < muls; m++) {
+                          BN_mod_mul_montgomery(acc, acc, elem, mont, pctx);
+                      }
+                      for (int s = 0; s < 16; s++) {
                           BN_mod_mul_montgomery(acc, acc, acc, mont, pctx);
-                          int mask = 0;
-                          for (int k = 0; k < 10; k++) {
-                              uint64_t c0 = rem[k][0] >> 63, c1 = rem[k][1] >> 63, c2 = rem[k][2] >> 63;
-                              rem[k][0] <<= 1;
-                              rem[k][1] = (rem[k][1] << 1) | c0;
-                              rem[k][2] = (rem[k][2] << 1) | c1;
-                              rem[k][3] = (rem[k][3] << 1) | c2;
-                              if (rem[k][3] >= l3) { rem[k][3] -= l3; mask |= (1 << k); }
-                          }
-                          if (mask) BN_mod_mul_montgomery(acc, acc, w, mont, pctx);
                       }
                   }
-                  BN_free(w);
-                  BN_free(acc);
-                  BN_CTX_free(pctx);
+                  BN_free(elem); BN_free(acc); BN_CTX_free(pctx);
               }
-              double dt_proof = now_sec() - t0;
-              printf("3) OpenMP Prover (%d cores, WIN=10): %.2f s (1/100th) -> Full 5h45m proof est: ~%.1f min\n",
-                     threads, dt_proof, (dt_proof * 100.0) / 60.0);
+              dt = now_sec() - t0;
+              printf("  [P] Pippenger k=16 (%d thr) : %5.2f s (1/%d) -> Full 2.56e10 proof est: ~%.1f min\n",
+                     threads, dt, SCALE, (dt * SCALE) / 60.0);
 
-              OPENSSL_free(sig_gmp);
-              OPENSSL_free(sig_ssl);
+              OPENSSL_free(sig_ref);
               BN_free(bnChk); BN_MONT_CTX_free(mont); BN_CTX_free(ctx); BN_free(bnN); BN_free(bnX);
+              mpz_clears(gN, gX, R64, R64inv, Nprime, tmp, NULL);
               return 0;
           }
           CEOF
 
           echo "=== Runner: ${{ matrix.runner }} ($(uname -m)) ==="
-          cc -O3 -march=native -flto -fopenmp /tmp/bench.c -lcrypto -lgmp -o /tmp/bench || \
-            cc -O3 -mcpu=native -flto -fopenmp /tmp/bench.c -lcrypto -lgmp -o /tmp/bench
-          /tmp/bench
+          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core|Flags" | head -n 8 || true
+
+          echo "--- Compiler: GCC ($(gcc --version | head -n1)) ---"
+          gcc -O3 -march=native -flto -fopenmp /tmp/bench_matrix.c -lcrypto -lgmp -o /tmp/bench_gcc || \
+            gcc -O3 -mcpu=native -flto -fopenmp /tmp/bench_matrix.c -lcrypto -lgmp -o /tmp/bench_gcc
+          /tmp/bench_gcc
+
+          echo "--- Compiler: Clang ($(clang --version | head -n1)) ---"
+          clang -O3 -march=native -flto -fopenmp /tmp/bench_matrix.c -lcrypto -lgmp -o /tmp/bench_clang || \
+            clang -O3 -mcpu=native -flto -fopenmp /tmp/bench_matrix.c -lcrypto -lgmp -o /tmp/bench_clang
+          /tmp/bench_clang

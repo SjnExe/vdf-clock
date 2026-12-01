@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GitHub VDF Time-Travel Verifier</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 780px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    label { display: block; font-weight: 600; margin-top: 1rem; }
+    input, textarea { width: 100%; font-family: monospace; padding: 0.5rem; box-sizing: border-box; }
+    .row { display: flex; gap: 0.75rem; margin-top: 1.2rem; flex-wrap: wrap; }
+    button { padding: 0.65rem 1.2rem; font-weight: 600; cursor: pointer; }
+    #status { margin-top: 1rem; padding: 0.85rem; font-weight: 600; border-radius: 6px; }
+    .ok { background: #dcfce7; color: #166534; }
+    .err { background: #fee2e2; color: #991b1b; }
+  </style>
+</head>
+<body>
+  <h1>Wesolowski VDF Verifier</h1>
+  <p>Verifies sequential squaring proofs against this repository's 2048-bit <code>genesis.json</code>.</p>
+
+  <label>Window Steps (T_window)</label>
+  <input id="T" type="text" placeholder="e.g. 27000000000" />
+
+  <label>Window Start State (x_start, 512 hex chars)</label>
+  <textarea id="x" rows="3"></textarea>
+
+  <label>Claimed Output State (y, 512 hex chars)</label>
+  <textarea id="y" rows="3"></textarea>
+
+  <label>Wesolowski Proof (pi, 512 hex chars)</label>
+  <textarea id="pi" rows="3"></textarea>
+
+  <div class="row">
+    <button id="verifyBtn">Verify Proof Above</button>
+    <button id="verifyChainBtn">Verify Full Chain From Day 0 (epoch.bin)</button>
+  </div>
+  <div id="status">Loading genesis.json and state.json...</div>
+
+  <script>
+    let genesis = null;
+
+    function modPow(base, exp, mod) {
+      let res = 1n;
+      base %= mod;
+      while (exp > 0n) {
+        if (exp & 1n) res = (res * base) % mod;
+        base = (base * base) % mod;
+        exp >>= 1n;
+      }
+      return res;
+    }
+
+    function isProbablePrime(n) {
+      if (n < 2n || (n & 1n) === 0n) return n === 2n;
+      let d = n - 1n, s = 0n;
+      while ((d & 1n) === 0n) { d >>= 1n; s++; }
+      for (const a of [2n, 3n, 5n, 7n, 11n, 13n, 17n, 19n, 23n, 29n, 31n, 37n]) {
+        if (a >= n) break;
+        let x = modPow(a, d, n);
+        if (x === 1n || x === n - 1n) continue;
+        let composite = true;
+        for (let r = 1n; r < s; r++) {
+          x = (x * x) % n;
+          if (x === n - 1n) { composite = false; break; }
+        }
+        if (composite) return false;
+      }
+      return true;
+    }
+
+    async function deriveChallengePrime(Nhex, xHex, yHex, Tstr) {
+      const msg = new TextEncoder().encode(`wesolowski-l:${Nhex}:${xHex}:${yHex}:${Tstr}`);
+      const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", msg));
+      let l = 0n;
+      for (const b of hash) l = (l << 8n) | BigInt(b);
+      l |= (1n << 255n) | 1n;
+      while (!isProbablePrime(l)) l += 2n;
+      return l;
+    }
+
+    async function verifyBlock(N, Nhex, T, xHex, yHex, piHex) {
+      const x = BigInt("0x" + xHex);
+      const y = BigInt("0x" + yHex);
+      const pi = BigInt("0x" + piHex);
+      const l = await deriveChallengePrime(Nhex, xHex, yHex, T.toString());
+      const r = modPow(2n, T, l);
+      const lhs = (modPow(pi, l, N) * modPow(x, r, N)) % N;
+      return lhs === y;
+    }
+
+    function bytesToHex(bytes) {
+      let s = "";
+      for (let i = 0; i < bytes.length; i++) s += bytes[i].toString(16).padStart(2, "0");
+      return s;
+    }
+
+    async function verifySingle() {
+      const status = document.getElementById("status");
+      try {
+        if (!genesis) genesis = await (await fetch("./genesis.json", { cache: "no-store" })).json();
+        const t0 = performance.now();
+        const Nhex = genesis.N.trim().toLowerCase().padStart(512, "0");
+        const xHex = document.getElementById("x").value.trim().toLowerCase().padStart(512, "0");
+        const yHex = document.getElementById("y").value.trim().toLowerCase().padStart(512, "0");
+        const piHex = document.getElementById("pi").value.trim().toLowerCase().padStart(512, "0");
+        const T = BigInt(document.getElementById("T").value.trim());
+
+        const ok = await verifyBlock(BigInt("0x" + Nhex), Nhex, T, xHex, yHex, piHex);
+        const ms = (performance.now() - t0).toFixed(2);
+        status.className = ok ? "ok" : "err";
+        status.textContent = ok
+          ? `VALID PROOF — Verified ${T.toLocaleString()} sequential squarings in ${ms} ms.`
+          : `INVALID PROOF — Verification failed (${ms} ms).`;
+      } catch (e) {
+        status.className = "err";
+        status.textContent = "Error: " + e.message;
+      }
+    }
+
+    async function verifyFullChain() {
+      const status = document.getElementById("status");
+      try {
+        if (!genesis) genesis = await (await fetch("./genesis.json", { cache: "no-store" })).json();
+        const buf = await (await fetch("./epoch.bin", { cache: "no-store" })).arrayBuffer();
+        const recSize = 520;
+        const count = Math.floor(buf.byteLength / recSize);
+        if (count === 0) {
+          status.className = "ok";
+          status.textContent = "No epochs recorded in epoch.bin yet (T = 0).";
+          return;
+        }
+        const t0 = performance.now();
+        const Nhex = genesis.N.trim().toLowerCase().padStart(512, "0");
+        const N = BigInt("0x" + Nhex);
+        const view = new DataView(buf);
+        let prevT = 0n;
+        let prevY = genesis.x0.trim().toLowerCase().padStart(512, "0");
+
+        for (let i = 0; i < count; i++) {
+          const off = i * recSize;
+          const totalT = view.getBigUint64(off, true);
+          const winT = totalT - prevT;
+          const yHex = bytesToHex(new Uint8Array(buf, off + 8, 256));
+          const piHex = bytesToHex(new Uint8Array(buf, off + 264, 256));
+          if (!(await verifyBlock(N, Nhex, winT, prevY, yHex, piHex))) {
+            status.className = "err";
+            status.textContent = `CHAIN BROKEN at epoch #${i + 1} (T=${totalT}).`;
+            return;
+          }
+          prevT = totalT;
+          prevY = yHex;
+        }
+        const ms = (performance.now() - t0).toFixed(2);
+        status.className = "ok";
+        status.textContent = `FULL CHAIN VALID — Verified ${count} epochs (${prevT.toLocaleString()} total steps from Day 0) in ${ms} ms.`;
+      } catch (e) {
+        status.className = "err";
+        status.textContent = "Error: " + e.message;
+      }
+    }
+
+    (async () => {
+      try {
+        genesis = await (await fetch("./genesis.json", { cache: "no-store" })).json();
+        const s = await (await fetch("./state.json", { cache: "no-store" })).json();
+        document.getElementById("T").value = s.T_window;
+        document.getElementById("x").value = s.x_start;
+        document.getElementById("y").value = s.y;
+        document.getElementById("pi").value = s.pi;
+        if (BigInt(s.T_window) > 0n) await verifySingle();
+        else document.getElementById("status").textContent = "Genesis loaded (T = 0). Trigger workflow to begin.";
+      } catch (e) {
+        document.getElementById("status").textContent = "Ready — paste future proof values above.";
+      }
+    })();
+
+    document.getElementById("verifyBtn").addEventListener("click", verifySingle);
+    document.getElementById("verifyChainBtn").addEventListener("click", verifyFullChain);
+  </script>
+</body>
+</html>

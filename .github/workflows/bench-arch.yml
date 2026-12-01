@@ -1,4 +1,4 @@
-name: Tailored Architecture Benchmark (x86_64 vs ARM64)
+name: Ultimate 3-Platform Benchmark (M1 vs x86_64 vs ARM64)
 
 on:
   workflow_dispatch:
@@ -8,28 +8,45 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-26.04, ubuntu-26.04-arm]
+        include:
+          - name: macos-26-m1
+            runner: macos-26
+          - name: ubuntu-26.04-arm
+            runner: ubuntu-26.04-arm
+          - name: ubuntu-26.04-x64-a
+            runner: ubuntu-26.04
+          - name: ubuntu-26.04-x64-b
+            runner: ubuntu-26.04
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Install build deps
+      - name: Install build deps (Linux)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libssl-dev zlib1g-dev libzstd-dev
           sudo apt-get install -y -qq libjitterentropy-dev || true
 
-      - name: Write tailored benchmark source
+      - name: Ensure OpenSSL 3 (macOS)
+        if: runner.os == 'macOS'
         run: |
-          cat << 'CEOF' > /tmp/bench_tailored.c
+          brew list openssl@3 >/dev/null 2>&1 || brew install openssl@3
+
+      - name: Write cross-platform tailored benchmark
+        run: |
+          cat << 'CEOF' > /tmp/bench_ultra.c
+          #if defined(__linux__)
           #define _GNU_SOURCE
-          #include <omp.h>
-          #include <openssl/bn.h>
           #include <sched.h>
+          #endif
+          #include <openssl/bn.h>
+          #include <pthread.h>
           #include <stdatomic.h>
           #include <stdint.h>
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
           #include <time.h>
+          #include <unistd.h>
 
           #if defined(__x86_64__)
           #include <immintrin.h>
@@ -72,143 +89,7 @@ jobs:
               return ~inv + 1;
           }
 
-          /* =====================================================================
-           * x86_64 TAILORED KERNEL 1: ADX + BMI2 Dedicated 32-Limb Squarer
-           * ===================================================================== */
           #if defined(__x86_64__)
-          #define ADX_STEP2(off0, off1) \
-              "mulx " #off0 "(%[src]), %[lo], %[c1]\n\t" \
-              "adcx " #off0 "(%[dst]), %[lo]\n\t" \
-              "adox %[c0], %[lo]\n\t" \
-              "mov  %[lo], " #off0 "(%[dst])\n\t" \
-              "mulx " #off1 "(%[src]), %[lo], %[c0]\n\t" \
-              "adcx " #off1 "(%[dst]), %[lo]\n\t" \
-              "adox %[c1], %[lo]\n\t" \
-              "mov  %[lo], " #off1 "(%[dst])\n\t"
-
-          __attribute__((target("adx,bmi2"), always_inline))
-          static inline uint64_t addmul_32_adx(uint64_t *dst, const uint64_t *src, uint64_t m) {
-              uint64_t c0, c1, lo;
-              __asm__ __volatile__(
-                  "xor %[c0], %[c0]\n\t"
-                  ADX_STEP2(0, 8)     ADX_STEP2(16, 24)
-                  ADX_STEP2(32, 40)   ADX_STEP2(48, 56)
-                  ADX_STEP2(64, 72)   ADX_STEP2(80, 88)
-                  ADX_STEP2(96, 104)  ADX_STEP2(112, 120)
-                  ADX_STEP2(128, 136) ADX_STEP2(144, 152)
-                  ADX_STEP2(160, 168) ADX_STEP2(176, 184)
-                  ADX_STEP2(192, 200) ADX_STEP2(208, 216)
-                  ADX_STEP2(224, 232) ADX_STEP2(240, 248)
-                  "mov $0, %[lo]\n\t"
-                  "adcx %[lo], %[c0]\n\t"
-                  "adox %[lo], %[c0]\n\t"
-                  : [c0] "=&r"(c0), [c1] "=&r"(c1), [lo] "=&r"(lo)
-                  : [dst] "r"(dst), [src] "r"(src), "d"(m)
-                  : "cc", "memory"
-              );
-              return c0;
-          }
-
-          __attribute__((target("adx,bmi2"), always_inline))
-          static inline uint64_t addmul_var_adx(uint64_t *dst, const uint64_t *src, uint64_t m, int n) {
-              int rem = n & 3;
-              uint64_t c0 = 0;
-              for (int j = 0; j < rem; j++) {
-                  __uint128_t p = (__uint128_t)m * src[j] + dst[j] + c0;
-                  dst[j] = (uint64_t)p;
-                  c0 = (uint64_t)(p >> 64);
-              }
-              uint64_t quads = (uint64_t)(n >> 2);
-              if (quads > 0) {
-                  dst += rem;
-                  src += rem;
-                  uint64_t c1, lo;
-                  __asm__ __volatile__(
-                      "xor %%eax, %%eax\n\t"
-                      "1:\n\t"
-                      ADX_STEP2(0, 8)
-                      ADX_STEP2(16, 24)
-                      "lea 32(%[src]), %[src]\n\t"
-                      "lea 32(%[dst]), %[dst]\n\t"
-                      "lea -1(%[q]), %[q]\n\t"
-                      "jrcxz 2f\n\t"
-                      "jmp 1b\n\t"
-                      "2:\n\t"
-                      "mov $0, %[lo]\n\t"
-                      "adcx %[lo], %[c0]\n\t"
-                      "adox %[lo], %[c0]\n\t"
-                      : [dst] "+r"(dst), [src] "+r"(src), [q] "+c"(quads),
-                        [c0] "+r"(c0), [c1] "=&r"(c1), [lo] "=&r"(lo)
-                      : "d"(m)
-                      : "eax", "cc", "memory"
-                  );
-              }
-              return c0;
-          }
-
-          __attribute__((target("adx,bmi2")))
-          static void x86_adx_mont_sqr_n(uint64_t a[LIMBS], const uint64_t N[LIMBS], uint64_t inv, uint64_t steps) {
-              uint64_t t[LIMBS * 2] __attribute__((aligned(64)));
-              for (uint64_t s = 0; s < steps; s++) {
-                  t[0] = 0;
-                  t[LIMBS * 2 - 1] = 0;
-
-                  uint64_t c = 0, a0 = a[0];
-                  for (int j = 1; j < LIMBS; j++) {
-                      __uint128_t p = (__uint128_t)a0 * a[j] + c;
-                      t[j] = (uint64_t)p;
-                      c = (uint64_t)(p >> 64);
-                  }
-                  t[LIMBS] = c;
-
-                  for (int i = 1; i < LIMBS - 1; i++) {
-                      t[i + LIMBS] = addmul_var_adx(t + 2 * i + 1, a + i + 1, a[i], LIMBS - 1 - i);
-                  }
-
-                  uint64_t cd = 0, ca = 0;
-                  for (int i = 0; i < LIMBS; i++) {
-                      uint64_t v0 = t[2 * i], d0 = (v0 << 1) | cd; cd = v0 >> 63;
-                      uint64_t v1 = t[2 * i + 1], d1 = (v1 << 1) | cd; cd = v1 >> 63;
-                      __uint128_t sq = (__uint128_t)a[i] * a[i];
-                      __uint128_t s0 = (__uint128_t)d0 + (uint64_t)sq + ca;
-                      t[2 * i] = (uint64_t)s0;
-                      __uint128_t s1 = (__uint128_t)d1 + (uint64_t)(sq >> 64) + (uint64_t)(s0 >> 64);
-                      t[2 * i + 1] = (uint64_t)s1;
-                      ca = (uint64_t)(s1 >> 64);
-                  }
-
-                  uint64_t carry_hi = 0;
-                  for (int i = 0; i < LIMBS; i++) {
-                      uint64_t m = t[i] * inv;
-                      uint64_t rc = addmul_32_adx(t + i, N, m);
-                      __uint128_t sum = (__uint128_t)t[i + LIMBS] + rc + carry_hi;
-                      t[i + LIMBS] = (uint64_t)sum;
-                      carry_hi = (uint64_t)(sum >> 64);
-                  }
-
-                  int ge = (carry_hi != 0);
-                  if (!ge) {
-                      for (int i = LIMBS - 1; i >= 0; i--) {
-                          if (t[LIMBS + i] != N[i]) { ge = (t[LIMBS + i] > N[i]); break; }
-                          if (i == 0) ge = 1;
-                      }
-                  }
-                  if (ge) {
-                      uint64_t bw = 0;
-                      for (int i = 0; i < LIMBS; i++) {
-                          __uint128_t d = (__uint128_t)t[LIMBS + i] - N[i] - bw;
-                          a[i] = (uint64_t)d;
-                          bw = (d >> 127) & 1;
-                      }
-                  } else {
-                      memcpy(a, t + LIMBS, LIMBS * sizeof(uint64_t));
-                  }
-              }
-          }
-
-          /* =====================================================================
-           * x86_64 TAILORED KERNEL 2: AVX-512 IFMA 5-ZMM Radix-2^52 Squarer
-           * ===================================================================== */
           __attribute__((target("avx512f,avx512ifma,avx512vl")))
           static void x86_ifma_mont_sqr_n(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
               __m512i n0 = _mm512_load_si512(N + 0);
@@ -224,7 +105,6 @@ jobs:
                   __m512i a2 = _mm512_load_si512(a + 16);
                   __m512i a3 = _mm512_load_si512(a + 24);
                   __m512i a4 = _mm512_load_si512(a + 32);
-
                   __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
                   uint64_t a_low = a[0];
 
@@ -253,7 +133,6 @@ jobs:
                       t2 = _mm512_alignr_epi64(t3, t2, 1);
                       t3 = _mm512_alignr_epi64(t4, t3, 1);
                       t4 = _mm512_alignr_epi64(zero, t4, 1);
-
                       t0 = _mm512_add_epi64(t0, _mm512_zextsi128_si512(_mm_cvtsi64_si128((long long)carry)));
 
                       t0 = _mm512_madd52hi_epu64(t0, vai, a0);
@@ -268,7 +147,6 @@ jobs:
                       t3 = _mm512_madd52hi_epu64(t3, vm, n3);
                       t4 = _mm512_madd52hi_epu64(t4, vm, n4);
                   }
-
                   uint64_t tmp[40] __attribute__((aligned(64)));
                   _mm512_store_si512(tmp + 0, t0);
                   _mm512_store_si512(tmp + 8, t1);
@@ -286,171 +164,80 @@ jobs:
           }
           #endif
 
-          /* =====================================================================
-           * ARM64 TAILORED KERNEL: 4x-Unrolled Out-of-Order Dedicated Squarer
-           * ===================================================================== */
-          #if defined(__aarch64__)
-          static inline uint64_t addmul_32_arm64(uint64_t *dst, const uint64_t *src, uint64_t m) {
-              uint64_t c = 0, cnt = 8;
-              uint64_t s0, s1, d0, d1, l0, h0, l1, h1;
-              __asm__ __volatile__(
-                  "1:\n\t"
-                  "ldp %[s0], %[s1], [%[src]], #16\n\t"
-                  "ldp %[d0], %[d1], [%[dst]]\n\t"
-                  "mul %[l0], %[m], %[s0]\n\t"
-                  "umulh %[h0], %[m], %[s0]\n\t"
-                  "mul %[l1], %[m], %[s1]\n\t"
-                  "umulh %[h1], %[m], %[s1]\n\t"
-                  "adds %[l0], %[l0], %[d0]\n\t"
-                  "adc %[h0], %[h0], xzr\n\t"
-                  "adds %[l0], %[l0], %[c]\n\t"
-                  "adc %[c], %[h0], xzr\n\t"
-                  "adds %[l1], %[l1], %[d1]\n\t"
-                  "adc %[h1], %[h1], xzr\n\t"
-                  "adds %[l1], %[l1], %[c]\n\t"
-                  "adc %[c], %[h1], xzr\n\t"
-                  "stp %[l0], %[l1], [%[dst]], #16\n\t"
+          typedef struct {
+              int cpu_id;
+              const BN_ULONG *np;
+              const BN_ULONG *n0;
+              const BN_ULONG *init_m;
+              BN_MONT_CTX *mont;
+              const BIGNUM *bnX;
+              atomic_int *stop_flag;
+              uint64_t ops_done;
+          } bg_arg_t;
 
-                  "ldp %[s0], %[s1], [%[src]], #16\n\t"
-                  "ldp %[d0], %[d1], [%[dst]]\n\t"
-                  "mul %[l0], %[m], %[s0]\n\t"
-                  "umulh %[h0], %[m], %[s0]\n\t"
-                  "mul %[l1], %[m], %[s1]\n\t"
-                  "umulh %[h1], %[m], %[s1]\n\t"
-                  "adds %[l0], %[l0], %[d0]\n\t"
-                  "adc %[h0], %[h0], xzr\n\t"
-                  "adds %[l0], %[l0], %[c]\n\t"
-                  "adc %[c], %[h0], xzr\n\t"
-                  "adds %[l1], %[l1], %[d1]\n\t"
-                  "adc %[h1], %[h1], xzr\n\t"
-                  "adds %[l1], %[l1], %[c]\n\t"
-                  "adc %[c], %[h1], xzr\n\t"
-                  "stp %[l0], %[l1], [%[dst]], #16\n\t"
-
-                  "subs %[cnt], %[cnt], #1\n\t"
-                  "b.ne 1b\n\t"
-                  : [dst] "+r"(dst), [src] "+r"(src), [cnt] "+r"(cnt), [c] "+r"(c),
-                    [s0] "=&r"(s0), [s1] "=&r"(s1), [d0] "=&r"(d0), [d1] "=&r"(d1),
-                    [l0] "=&r"(l0), [h0] "=&r"(h0), [l1] "=&r"(l1), [h1] "=&r"(h1)
-                  : [m] "r"(m)
-                  : "cc", "memory"
-              );
-              return c;
-          }
-
-          static inline uint64_t addmul_var_arm64(uint64_t *dst, const uint64_t *src, uint64_t m, int n) {
-              uint64_t c = 0;
-              if (n & 1) {
-                  __uint128_t p = (__uint128_t)m * src[0] + dst[0];
-                  dst[0] = (uint64_t)p;
-                  c = (uint64_t)(p >> 64);
-                  dst++; src++;
-              }
-              uint64_t pairs = (uint64_t)(n >> 1);
-              if (pairs > 0) {
-                  uint64_t s0, s1, d0, d1, l0, h0, l1, h1;
-                  __asm__ __volatile__(
-                      "1:\n\t"
-                      "ldp %[s0], %[s1], [%[src]], #16\n\t"
-                      "ldp %[d0], %[d1], [%[dst]]\n\t"
-                      "mul %[l0], %[m], %[s0]\n\t"
-                      "umulh %[h0], %[m], %[s0]\n\t"
-                      "mul %[l1], %[m], %[s1]\n\t"
-                      "umulh %[h1], %[m], %[s1]\n\t"
-                      "adds %[l0], %[l0], %[d0]\n\t"
-                      "adc %[h0], %[h0], xzr\n\t"
-                      "adds %[l0], %[l0], %[c]\n\t"
-                      "adc %[c], %[h0], xzr\n\t"
-                      "adds %[l1], %[l1], %[d1]\n\t"
-                      "adc %[h1], %[h1], xzr\n\t"
-                      "adds %[l1], %[l1], %[c]\n\t"
-                      "adc %[c], %[h1], xzr\n\t"
-                      "stp %[l0], %[l1], [%[dst]], #16\n\t"
-                      "subs %[p], %[p], #1\n\t"
-                      "b.ne 1b\n\t"
-                      : [dst] "+r"(dst), [src] "+r"(src), [p] "+r"(pairs), [c] "+r"(c),
-                        [s0] "=&r"(s0), [s1] "=&r"(s1), [d0] "=&r"(d0), [d1] "=&r"(d1),
-                        [l0] "=&r"(l0), [h0] "=&r"(h0), [l1] "=&r"(l1), [h1] "=&r"(h1)
-                      : [m] "r"(m)
-                      : "cc", "memory"
-                  );
-              }
-              return c;
-          }
-
-          static void arm64_mont_sqr_n(uint64_t a[LIMBS], const uint64_t N[LIMBS], uint64_t inv, uint64_t steps) {
-              uint64_t t[LIMBS * 2] __attribute__((aligned(64)));
-              for (uint64_t s = 0; s < steps; s++) {
-                  t[0] = 0;
-                  t[LIMBS * 2 - 1] = 0;
-                  uint64_t c = 0, a0 = a[0];
-                  for (int j = 1; j < LIMBS; j++) {
-                      __uint128_t p = (__uint128_t)a0 * a[j] + c;
-                      t[j] = (uint64_t)p;
-                      c = (uint64_t)(p >> 64);
-                  }
-                  t[LIMBS] = c;
-
-                  for (int i = 1; i < LIMBS - 1; i++) {
-                      t[i + LIMBS] = addmul_var_arm64(t + 2 * i + 1, a + i + 1, a[i], LIMBS - 1 - i);
-                  }
-
-                  const uint64_t *ap = a;
-                  uint64_t *tp = t;
-                  uint64_t cnt = LIMBS, cd = 0, ncd, ai, x0, x1, lo, hi;
-                  __asm__ __volatile__(
-                      "adds xzr, xzr, xzr\n\t"
-                      "1:\n\t"
-                      "ldr %[ai], [%[ap]], #8\n\t"
-                      "ldp %[x0], %[x1], [%[tp]]\n\t"
-                      "mul %[lo], %[ai], %[ai]\n\t"
-                      "umulh %[hi], %[ai], %[ai]\n\t"
-                      "lsr %[ncd], %[x1], #63\n\t"
-                      "extr %[x1], %[x1], %[x0], #63\n\t"
-                      "orr %[x0], %[cd], %[x0], lsl #1\n\t"
-                      "mov %[cd], %[ncd]\n\t"
-                      "adcs %[x0], %[x0], %[lo]\n\t"
-                      "adcs %[x1], %[x1], %[hi]\n\t"
-                      "stp %[x0], %[x1], [%[tp]], #16\n\t"
-                      "sub %[cnt], %[cnt], #1\n\t"
-                      "cbnz %[cnt], 1b\n\t"
-                      : [ap] "+r"(ap), [tp] "+r"(tp), [cnt] "+r"(cnt), [cd] "+r"(cd),
-                        [ncd] "=&r"(ncd), [ai] "=&r"(ai), [x0] "=&r"(x0), [x1] "=&r"(x1),
-                        [lo] "=&r"(lo), [hi] "=&r"(hi)
-                      : : "cc", "memory"
-                  );
-
-                  uint64_t carry_hi = 0;
-                  for (int i = 0; i < LIMBS; i++) {
-                      uint64_t m = t[i] * inv;
-                      uint64_t rc = addmul_32_arm64(t + i, N, m);
-                      __uint128_t sum = (__uint128_t)t[i + LIMBS] + rc + carry_hi;
-                      t[i + LIMBS] = (uint64_t)sum;
-                      carry_hi = (uint64_t)(sum >> 64);
-                  }
-
-                  int ge = (carry_hi != 0);
-                  if (!ge) {
-                      for (int i = LIMBS - 1; i >= 0; i--) {
-                          if (t[LIMBS + i] != N[i]) { ge = (t[LIMBS + i] > N[i]); break; }
-                          if (i == 0) ge = 1;
-                      }
-                  }
-                  if (ge) {
-                      uint64_t bw = 0;
-                      for (int i = 0; i < LIMBS; i++) {
-                          __uint128_t d = (__uint128_t)t[LIMBS + i] - N[i] - bw;
-                          a[i] = (uint64_t)d;
-                          bw = (d >> 127) & 1;
-                      }
-                  } else {
-                      memcpy(a, t + LIMBS, LIMBS * sizeof(uint64_t));
-                  }
-              }
-          }
+          static void *bg_worker(void *arg) {
+              bg_arg_t *a = (bg_arg_t *)arg;
+          #if defined(__linux__)
+              cpu_set_t set;
+              CPU_ZERO(&set);
+              CPU_SET(a->cpu_id, &set);
+              pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+          #elif defined(__APPLE__)
+              pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
           #endif
+              uint64_t ops = 0;
+          #ifdef USE_DIRECT_ASM
+              BN_ULONG x[LIMBS] __attribute__((aligned(64)));
+              BN_ULONG y[LIMBS] __attribute__((aligned(64)));
+              memcpy(x, a->init_m, sizeof(x));
+              memcpy(y, a->init_m, sizeof(y));
+              while (!atomic_load_explicit(a->stop_flag, memory_order_relaxed)) {
+                  for (int i = 0; i < 1000; i++) {
+                      bn_mul_mont(x, x, y, a->np, a->n0, LIMBS);
+                  }
+                  ops += 1000;
+              }
+          #else
+              BN_CTX *ctx = BN_CTX_new();
+              BIGNUM *x = BN_dup(a->bnX), *y = BN_dup(a->bnX);
+              while (!atomic_load_explicit(a->stop_flag, memory_order_relaxed)) {
+                  for (int i = 0; i < 1000; i++) {
+                      BN_mod_mul_montgomery(x, x, y, a->mont, ctx);
+                  }
+                  ops += 1000;
+              }
+              BN_free(x); BN_free(y); BN_CTX_free(ctx);
+          #endif
+              a->ops_done = ops;
+              return NULL;
+          }
 
           int main(void) {
+              int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
+              uint64_t sibling_mask = 1ULL;
+          #if defined(__linux__)
+              FILE *sf = fopen("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", "r");
+              if (sf) {
+                  char buf[128] = {0};
+                  if (fgets(buf, sizeof(buf), sf)) {
+                      char *p = buf;
+                      while (*p) {
+                          int lo = (int)strtol(p, &p, 10), hi = lo;
+                          if (*p == '-') { p++; hi = (int)strtol(p, &p, 10); }
+                          for (int c = lo; c <= hi && c < 64; c++) sibling_mask |= (1ULL << c);
+                          if (*p == ',' || *p == '\n') p++; else break;
+                      }
+                  }
+                  fclose(sf);
+              }
+              cpu_set_t set0;
+              CPU_ZERO(&set0);
+              CPU_SET(0, &set0);
+              pthread_setaffinity_np(pthread_self(), sizeof(set0), &set0);
+          #elif defined(__APPLE__)
+              pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+          #endif
+
               BIGNUM *bnN = NULL, *bnX = NULL, *bnChk = BN_new();
               BN_hex2bn(&bnN, N_HEX);
               BN_hex2bn(&bnX, X_HEX);
@@ -478,8 +265,9 @@ jobs:
                   for (int i = 0; i < 10000; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
                   iters += 10000;
               }
+              double solo_rate = iters / dt;
               printf("[1] OpenSSL BN_MONT wrapper : %5.2f M ops/s (%6.1f ns) | sig=%.16s (REF)\n",
-                     (iters / dt) / 1e6, (dt * 1e9) / iters, sig_ref);
+                     solo_rate / 1e6, (dt * 1e9) / iters, sig_ref);
 
           #ifdef USE_DIRECT_ASM
               BN_ULONG da[LIMBS] __attribute__((aligned(64)));
@@ -501,35 +289,16 @@ jobs:
                   }
                   iters += 10000;
               }
+              solo_rate = iters / dt;
               printf("[2] OpenSSL Direct ASM      : %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
-                     (iters / dt) / 1e6, (dt * 1e9) / iters, sig_dir,
+                     solo_rate / 1e6, (dt * 1e9) / iters, sig_dir,
                      !strcmp(sig_ref, sig_dir) ? "MATCH" : "MISMATCH");
               OPENSSL_free(sig_dir);
           #endif
 
           #if defined(__x86_64__)
-              if (__builtin_cpu_supports("adx") && __builtin_cpu_supports("bmi2")) {
-                  uint64_t xa[LIMBS] __attribute__((aligned(64)));
-                  memcpy(xa, init_m, sizeof(xa));
-                  x86_adx_mont_sqr_n(xa, np, n0[0], VERIFY);
-                  BN_lebin2bn((const unsigned char *)xa, 256, bnChk);
-                  BN_from_montgomery(bnChk, bnChk, mont, ctx);
-                  char *sig_adx = BN_bn2hex(bnChk);
-
-                  iters = 0; t0 = now_sec();
-                  while ((dt = now_sec() - t0) < 2.0) {
-                      x86_adx_mont_sqr_n(xa, np, n0[0], 10000);
-                      iters += 10000;
-                  }
-                  printf("[3] Custom x86 ADX+BMI2 Sqr : %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
-                         (iters / dt) / 1e6, (dt * 1e9) / iters, sig_adx,
-                         !strcmp(sig_ref, sig_adx) ? "MATCH" : "MISMATCH");
-                  OPENSSL_free(sig_adx);
-              }
-
               if (__builtin_cpu_supports("avx512ifma")) {
-                  BIGNUM *bnR52 = BN_new(), *bnR52inv = BN_new(), *bnX52 = BN_new();
-                  BIGNUM *bnOrigX = NULL;
+                  BIGNUM *bnR52 = BN_new(), *bnR52inv = BN_new(), *bnX52 = BN_new(), *bnOrigX = NULL;
                   BN_hex2bn(&bnOrigX, X_HEX);
                   BN_set_bit(bnR52, 2080);
                   BN_mod_inverse(bnR52inv, bnR52, bnN, ctx);
@@ -565,82 +334,52 @@ jobs:
                       x86_ifma_mont_sqr_n(X52, N52, inv52, 10000);
                       iters += 10000;
                   }
-                  printf("[4] Custom x86 AVX512-IFMA  : %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
+                  printf("[3] x86 AVX-512 IFMA 5-ZMM  : %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
                          (iters / dt) / 1e6, (dt * 1e9) / iters, sig_ifma,
                          !strcmp(sig_ref, sig_ifma) ? "MATCH" : "MISMATCH");
                   OPENSSL_free(sig_ifma);
                   BN_free(bnOrigX); BN_free(bnX52); BN_free(bnR52inv); BN_free(bnR52);
               } else {
-                  printf("[4] Custom x86 AVX512-IFMA  : (CPU lacks AVX-512 IFMA)\n");
+                  printf("[3] x86 AVX-512 IFMA 5-ZMM  : (CPU lacks AVX-512 IFMA)\n");
               }
           #endif
 
-          #if defined(__aarch64__)
-              uint64_t aa[LIMBS] __attribute__((aligned(64)));
-              memcpy(aa, init_m, sizeof(aa));
-              arm64_mont_sqr_n(aa, np, n0[0], VERIFY);
-              BN_lebin2bn((const unsigned char *)aa, 256, bnChk);
-              BN_from_montgomery(bnChk, bnChk, mont, ctx);
-              char *sig_arm = BN_bn2hex(bnChk);
+              /* HT-Aware Rolling Background Prover Test */
+              int bg_cpus[64], n_bg = 0;
+              for (int c = 0; c < ncpus && c < 64; c++) {
+                  if (!(sibling_mask & (1ULL << c))) bg_cpus[n_bg++] = c;
+              }
+              atomic_int stop_bg = 0;
+              pthread_t tids[64];
+              bg_arg_t args[64];
+              for (int i = 0; i < n_bg; i++) {
+                  args[i] = (bg_arg_t){ bg_cpus[i], np, n0, init_m, mont, bnX, &stop_bg, 0 };
+                  pthread_create(&tids[i], NULL, bg_worker, &args[i]);
+              }
 
               iters = 0; t0 = now_sec();
-              while ((dt = now_sec() - t0) < 2.0) {
-                  arm64_mont_sqr_n(aa, np, n0[0], 10000);
+              while ((dt = now_sec() - t0) < 2.5) {
+          #ifdef USE_DIRECT_ASM
+                  for (int i = 0; i < 5000; i++) {
+                      bn_mul_mont(db, da, da, np, n0, LIMBS);
+                      bn_mul_mont(da, db, db, np, n0, LIMBS);
+                  }
+          #else
+                  for (int i = 0; i < 10000; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
+          #endif
                   iters += 10000;
               }
-              printf("[3] Custom ARM64 4x-Sqr ASM : %5.2f M ops/s (%6.1f ns) | sig=%.16s (%s)\n",
-                     (iters / dt) / 1e6, (dt * 1e9) / iters, sig_arm,
-                     !strcmp(sig_ref, sig_arm) ? "MATCH" : "MISMATCH");
-              OPENSSL_free(sig_arm);
-          #endif
-
-              atomic_int stop_bg = 0;
-              double solo_rate = 0, pipe_rate = 0;
-              #pragma omp parallel num_threads(4)
-              {
-                  int tid = omp_get_thread_num();
-                  cpu_set_t set;
-                  CPU_ZERO(&set);
-                  CPU_SET(tid, &set);
-                  sched_setaffinity(0, sizeof(set), &set);
-
-                  if (tid == 0) {
-                      BN_CTX *c0 = BN_CTX_new();
-                      BIGNUM *y0 = BN_dup(bnX);
-                      uint64_t it = 0;
-                      double st = now_sec(), el = 0;
-                      while ((el = now_sec() - st) < 1.5) {
-                          for (int i = 0; i < 10000; i++) BN_mod_mul_montgomery(y0, y0, y0, mont, c0);
-                          it += 10000;
-                      }
-                      solo_rate = it / el;
-                      BN_free(y0); BN_CTX_free(c0);
-                  }
-                  #pragma omp barrier
-
-                  if (tid == 0) {
-                      BN_CTX *c0 = BN_CTX_new();
-                      BIGNUM *y0 = BN_dup(bnX);
-                      uint64_t it = 0;
-                      double st = now_sec(), el = 0;
-                      while ((el = now_sec() - st) < 2.0) {
-                          for (int i = 0; i < 10000; i++) BN_mod_mul_montgomery(y0, y0, y0, mont, c0);
-                          it += 10000;
-                      }
-                      pipe_rate = it / el;
-                      atomic_store(&stop_bg, 1);
-                      BN_free(y0); BN_CTX_free(c0);
-                  } else {
-                      BN_CTX *cb = BN_CTX_new();
-                      BIGNUM *yb = BN_dup(bnX);
-                      while (!atomic_load(&stop_bg)) {
-                          for (int i = 0; i < 1000; i++) BN_mod_mul_montgomery(yb, yb, yb, mont, cb);
-                      }
-                      BN_free(yb); BN_CTX_free(cb);
-                  }
+              double pipe_rate = iters / dt;
+              atomic_store(&stop_bg, 1);
+              uint64_t bg_total = 0;
+              for (int i = 0; i < n_bg; i++) {
+                  pthread_join(tids[i], NULL);
+                  bg_total += args[i].ops_done;
               }
-              printf("[P] Pipelined Core-0 Impact : solo=%.2f M/s vs bg-prove=%.2f M/s (%.1f%% retained)\n",
-                     solo_rate / 1e6, pipe_rate / 1e6, (pipe_rate / solo_rate) * 100.0);
+              double bg_rate = bg_total / dt;
+              printf("[P] HT-Safe Pipeline (%d bg) : core0=%.2f M/s (%.1f%% kept) | bg-prover=%.2f M mul/s | 5h57m est=%.2e steps\n",
+                     n_bg, pipe_rate / 1e6, (pipe_rate / solo_rate) * 100.0,
+                     bg_rate / 1e6, pipe_rate * 21420.0);
 
               OPENSSL_free(sig_ref);
               BN_free(bnChk); BN_MONT_CTX_free(mont); BN_CTX_free(ctx); BN_free(bnN); BN_free(bnX);
@@ -648,25 +387,36 @@ jobs:
           }
           CEOF
 
-      - name: Compile and run tailored arch kernels
+      - name: Compile and run benchmark
         env:
-          RUNNER_NAME: ${{ matrix.runner }}
+          SLOT_NAME: ${{ matrix.name }}
         run: |
-          echo "=== Runner: $RUNNER_NAME ($(uname -m)) ==="
-          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core" || true
-          MULTIARCH=$(cc -print-multiarch)
-          LIBCRYPTO_A="/usr/lib/$MULTIARCH/libcrypto.a"
-          JENT_LIB=$(ls /usr/lib/$MULTIARCH/libjitterentropy.so* 2>/dev/null | head -n1 || true)
-
-          if [ -f "$LIBCRYPTO_A" ] && cc -O3 -march=native -flto -fopenmp -DUSE_DIRECT_ASM /tmp/bench_tailored.c \
-              "$LIBCRYPTO_A" $JENT_LIB -lz -lzstd -ldl -lpthread -o /tmp/bench 2>/dev/null; then
-            echo "Build: Static libcrypto.a (Direct bn_mul_mont ASM enabled)"
-          elif [ -f "$LIBCRYPTO_A" ] && cc -O3 -mcpu=native -flto -fopenmp -DUSE_DIRECT_ASM /tmp/bench_tailored.c \
-              "$LIBCRYPTO_A" $JENT_LIB -lz -lzstd -ldl -lpthread -o /tmp/bench 2>/dev/null; then
-            echo "Build: Static libcrypto.a (Direct bn_mul_mont ASM enabled)"
+          echo "=== Slot: $SLOT_NAME ($(uname -s) $(uname -m)) ==="
+          if [ "$(uname -s)" = "Darwin" ]; then
+            sysctl -n machdep.cpu.brand_string hw.ncpu hw.physicalcpu || true
+            OSSL="$(brew --prefix openssl@3)"
+            if [ -f "$OSSL/lib/libcrypto.a" ] && clang -O3 -mcpu=native -flto -DUSE_DIRECT_ASM \
+                -I"$OSSL/include" /tmp/bench_ultra.c "$OSSL/lib/libcrypto.a" -lpthread -o /tmp/bench 2>/dev/null; then
+              echo "Build: macOS Static libcrypto.a (Direct bn_mul_mont ASM enabled)"
+            else
+              echo "Build: macOS Dynamic -lcrypto"
+              clang -O3 -mcpu=native -flto -I"$OSSL/include" -L"$OSSL/lib" /tmp/bench_ultra.c -lcrypto -lpthread -o /tmp/bench
+            fi
           else
-            echo "Build: Shared -lcrypto fallback"
-            cc -O3 -march=native -flto -fopenmp /tmp/bench_tailored.c -lcrypto -o /tmp/bench || \
-              cc -O3 -mcpu=native -flto -fopenmp /tmp/bench_tailored.c -lcrypto -o /tmp/bench
+            lscpu | grep -E "Model name|CPU\(s\)|Thread|Core" || true
+            MULTIARCH=$(cc -print-multiarch)
+            LIBCRYPTO_A="/usr/lib/$MULTIARCH/libcrypto.a"
+            JENT_LIB=$(ls /usr/lib/$MULTIARCH/libjitterentropy.so* 2>/dev/null | head -n1 || true)
+            if [ -f "$LIBCRYPTO_A" ] && cc -O3 -march=native -flto -DUSE_DIRECT_ASM /tmp/bench_ultra.c \
+                "$LIBCRYPTO_A" $JENT_LIB -lz -lzstd -ldl -lpthread -o /tmp/bench 2>/dev/null; then
+              echo "Build: Linux Static libcrypto.a (Direct bn_mul_mont ASM enabled)"
+            elif [ -f "$LIBCRYPTO_A" ] && cc -O3 -mcpu=native -flto -DUSE_DIRECT_ASM /tmp/bench_ultra.c \
+                "$LIBCRYPTO_A" $JENT_LIB -lz -lzstd -ldl -lpthread -o /tmp/bench 2>/dev/null; then
+              echo "Build: Linux Static libcrypto.a (Direct bn_mul_mont ASM enabled)"
+            else
+              echo "Build: Linux Shared -lcrypto"
+              cc -O3 -march=native -flto /tmp/bench_ultra.c -lcrypto -lpthread -o /tmp/bench || \
+                cc -O3 -mcpu=native -flto /tmp/bench_ultra.c -lcrypto -lpthread -o /tmp/bench
+            fi
           fi
           /tmp/bench

@@ -11,15 +11,16 @@ jobs:
         runner: [ubuntu-26.04, ubuntu-26.04-arm]
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Ensure OpenSSL headers
+      - name: Ensure OpenSSL and GMP headers
         run: |
-          if [ ! -f /usr/include/openssl/bn.h ]; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
+          if [ ! -f /usr/include/openssl/bn.h ] || [ ! -f /usr/include/gmp.h ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev libgmp-dev
           fi
 
       - name: Compile and run 2048-bit VDF + 4-core OpenMP benchmark
         run: |
           cat << 'CEOF' > /tmp/bench.c
+          #include <gmp.h>
           #include <omp.h>
           #include <openssl/bn.h>
           #include <stdint.h>
@@ -61,6 +62,21 @@ jobs:
               return ~inv + 1;
           }
 
+          static inline void gmp_mont_sqr(mp_limb_t *xp, const mp_limb_t *np, mp_limb_t inv) {
+              mp_limb_t prod[65];
+              prod[64] = 0;
+              mpn_sqr(prod, xp, 32);
+              for (int i = 0; i < 32; i++) {
+                  mp_limb_t m = prod[i] * inv;
+                  mp_limb_t c = mpn_addmul_1(prod + i, np, 32, m);
+                  mpn_add_1(prod + i + 32, prod + i + 32, 33 - i, c);
+              }
+              if (prod[64] || mpn_cmp(prod + 32, np, 32) >= 0)
+                  mpn_sub_n(xp, prod + 32, np, 32);
+              else
+                  mpn_copyi(xp, prod + 32, 32);
+          }
+
           int main(void) {
               BIGNUM *bnN = NULL, *bnX = NULL, *bnChk = BN_new();
               BN_hex2bn(&bnN, N_HEX);
@@ -82,13 +98,13 @@ jobs:
 
               uint64_t iters = 0;
               double t0 = now_sec(), dt = 0;
-              while ((dt = now_sec() - t0) < 3.0) {
+              while ((dt = now_sec() - t0) < 2.5) {
                   for (int i = 0; i < 10000; i++) BN_mod_mul_montgomery(bnX, bnX, bnX, mont, ctx);
                   iters += 10000;
               }
               double rate_ssl = iters / dt;
-              printf("OpenSSL BN_MONT wrapper : %.2f M ops/s (%.1f ns/step) | 5h40m est: %.2e steps | sig=%.16s\n",
-                     rate_ssl / 1e6, (dt * 1e9) / iters, rate_ssl * 20400.0, sig_ssl);
+              printf("1) OpenSSL BN_MONT wrapper : %.2f M ops/s (%.1f ns/step) | 5h45m: %.2e steps | sig=%.16s\n",
+                     rate_ssl / 1e6, (dt * 1e9) / iters, rate_ssl * 20700.0, sig_ssl);
 
           #ifdef USE_DIRECT_ASM
               BN_ULONG a[32] __attribute__((aligned(64)));
@@ -103,7 +119,7 @@ jobs:
               char *sig_dir = BN_bn2hex(bnChk);
 
               iters = 0; t0 = now_sec();
-              while ((dt = now_sec() - t0) < 3.0) {
+              while ((dt = now_sec() - t0) < 2.5) {
                   for (int i = 0; i < 5000; i++) {
                       bn_mul_mont(b, a, a, np, n0, 32);
                       bn_mul_mont(a, b, b, np, n0, 32);
@@ -111,31 +127,60 @@ jobs:
                   iters += 10000;
               }
               double rate_dir = iters / dt;
-              printf("OpenSSL Direct ASM      : %.2f M ops/s (%.1f ns/step) | 5h40m est: %.2e steps | sig=%.16s (%s)\n",
-                     rate_dir / 1e6, (dt * 1e9) / iters, rate_dir * 20400.0, sig_dir,
+              printf("2) OpenSSL Direct ASM      : %.2f M ops/s (%.1f ns/step) | 5h45m: %.2e steps | sig=%.16s (%s)\n",
+                     rate_dir / 1e6, (dt * 1e9) / iters, rate_dir * 20700.0, sig_dir,
                      strcmp(sig_ssl, sig_dir) == 0 ? "MATCH" : "MISMATCH");
               OPENSSL_free(sig_dir);
           #endif
 
+              mp_limb_t gx[32] __attribute__((aligned(64)));
+              memcpy(gx, init_m, sizeof(gx));
+              for (int i = 0; i < 10000; i++) gmp_mont_sqr(gx, np, n0[0]);
+              BN_lebin2bn((const unsigned char *)gx, 256, bnChk);
+              BN_from_montgomery(bnChk, bnChk, mont, ctx);
+              char *sig_gmp = BN_bn2hex(bnChk);
+
+              iters = 0; t0 = now_sec();
+              while ((dt = now_sec() - t0) < 2.5) {
+                  for (int i = 0; i < 10000; i++) gmp_mont_sqr(gx, np, n0[0]);
+                  iters += 10000;
+              }
+              double rate_gmp = iters / dt;
+              printf("3) GMP mpn_sqr+addmul ASM  : %.2f M ops/s (%.1f ns/step) | 5h45m: %.2e steps | sig=%.16s (%s)\n",
+                     rate_gmp / 1e6, (dt * 1e9) / iters, rate_gmp * 20700.0, sig_gmp,
+                     strcmp(sig_ssl, sig_gmp) == 0 ? "MATCH" : "MISMATCH");
+
+              /* 4-Core OpenMP Prover (WIN_BITS=10, stack uint64_t[4], M=108000, B=2500 -> 1/100th of 5h45m) */
               int threads = omp_get_max_threads();
-              const uint64_t M = 144000, B = 25000;
+              const uint64_t M = 108000, B = 2500, WIN = 10;
               t0 = now_sec();
               #pragma omp parallel
               {
                   BN_CTX *pctx = BN_CTX_new();
                   BIGNUM *acc = BN_dup(bnX);
                   BIGNUM *w = BN_dup(bnX);
-                  uint64_t rem[4] = {0x123456789abcdef1ULL, 0xfedcba9876543213ULL, 0x1111222233334444ULL, 0x9999aaaabbbbccccULL};
+                  uint64_t rem[10][4];
+                  for (int k = 0; k < 10; k++) {
+                      rem[k][0] = 0x123456789abcdef1ULL + (uint64_t)k;
+                      rem[k][1] = 0xfedcba9876543213ULL;
+                      rem[k][2] = 0x1111222233334444ULL;
+                      rem[k][3] = 0x7999aaaabbbbccccULL;
+                  }
+                  const uint64_t l3 = 0x8000000000000005ULL;
                   #pragma omp for schedule(static)
-                  for (uint64_t g = 0; g < M / 8; g++) {
+                  for (uint64_t g = 0; g < M / WIN; g++) {
                       for (uint64_t s = 0; s < B; s++) {
                           BN_mod_mul_montgomery(acc, acc, acc, mont, pctx);
                           int mask = 0;
-                          for (int k = 0; k < 8; k++) {
-                              rem[0] = (rem[0] << 1) ^ (uint64_t)(g + k + s);
-                              if (rem[0] & (1ULL << 63)) mask |= (1 << k);
+                          for (int k = 0; k < 10; k++) {
+                              uint64_t c0 = rem[k][0] >> 63, c1 = rem[k][1] >> 63, c2 = rem[k][2] >> 63;
+                              rem[k][0] <<= 1;
+                              rem[k][1] = (rem[k][1] << 1) | c0;
+                              rem[k][2] = (rem[k][2] << 1) | c1;
+                              rem[k][3] = (rem[k][3] << 1) | c2;
+                              if (rem[k][3] >= l3) { rem[k][3] -= l3; mask |= (1 << k); }
                           }
-                          if (mask & 1) BN_mod_mul_montgomery(acc, acc, w, mont, pctx);
+                          if (mask) BN_mod_mul_montgomery(acc, acc, w, mont, pctx);
                       }
                   }
                   BN_free(w);
@@ -143,9 +188,10 @@ jobs:
                   BN_CTX_free(pctx);
               }
               double dt_proof = now_sec() - t0;
-              printf("OpenMP Prover (%d cores) : %.2f s (1/10th scale) -> Full 5h40m proof est: ~%.1f min\n",
-                     threads, dt_proof, (dt_proof * 10.0) / 60.0);
+              printf("4) OpenMP Prover (%d cores, WIN=10): %.2f s (1/100th) -> Full 5h45m proof est: ~%.1f min\n",
+                     threads, dt_proof, (dt_proof * 100.0) / 60.0);
 
+              OPENSSL_free(sig_gmp);
               OPENSSL_free(sig_ssl);
               BN_free(bnChk); BN_MONT_CTX_free(mont); BN_CTX_free(ctx); BN_free(bnN); BN_free(bnX);
               return 0;
@@ -153,22 +199,17 @@ jobs:
           CEOF
 
           echo "=== Runner: ${{ matrix.runner }} ($(uname -m)) ==="
-          lscpu | grep -E "Model name|CPU\(s\)|Thread|Core" || true
           mkdir -p /tmp/mont_objs && cd /tmp/mont_objs
           LIBCRYPTO_A="/usr/lib/$(cc -print-multiarch)/libcrypto.a"
+          MONT_OBJ=""
           if [ -f "$LIBCRYPTO_A" ]; then
-            OBJS=$(ar t "$LIBCRYPTO_A" | grep -E 'mont.*\.o$' || true)
-            if [ -n "$OBJS" ]; then
-              ar x "$LIBCRYPTO_A" $OBJS
-            fi
+            MONT_OBJ=$(nm -g --defined-only "$LIBCRYPTO_A" 2>/dev/null | awk '/\.o:$/{f=$1; sub(/:$/,"",f)} / T bn_mul_mont$/{print f; exit}')
           fi
-          if ls /tmp/mont_objs/*.o >/dev/null 2>&1 && \
-             cc -O3 -march=native -flto -fopenmp -DUSE_DIRECT_ASM /tmp/bench.c /tmp/mont_objs/*.o -lcrypto -o /tmp/bench 2>/dev/null; then
-            echo "Linked direct OpenSSL assembly object(s) cleanly"
+          if [ -n "$MONT_OBJ" ]; then
+            ar x "$LIBCRYPTO_A" "$MONT_OBJ"
+            cc -O3 -march=native -flto -fopenmp -DUSE_DIRECT_ASM /tmp/bench.c "/tmp/mont_objs/$MONT_OBJ" -lcrypto -lgmp -o /tmp/bench
+            echo "Linked direct OpenSSL ASM object: $MONT_OBJ"
           else
-            cc -O3 -march=native -flto -fopenmp /tmp/bench.c -lcrypto -o /tmp/bench
+            cc -O3 -march=native -flto -fopenmp /tmp/bench.c -lcrypto -lgmp -o /tmp/bench
           fi
-          echo "--- Default Scheduler ---"
           /tmp/bench
-          echo "--- Pinned Core 0 (taskset -c 0) ---"
-          taskset -c 0 /tmp/bench

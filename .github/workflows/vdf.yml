@@ -68,7 +68,7 @@ jobs:
           git push
 
       - name: Chain next 6h run
-        if: always() && steps.silicon.outputs.skip != 'true'
+        if: success() && steps.silicon.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run vdf.yml

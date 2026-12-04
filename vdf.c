@@ -563,7 +563,9 @@ static void cmd_step(double budget_seconds) {
     }
     double prove_muls_per_sec = cal_ops / (now_sec() - cal_t0);
 
-    cpu_set_t set0;
+    cpu_set_t orig_set, set0;
+    CPU_ZERO(&orig_set);
+    int has_orig_affinity = (sched_getaffinity(0, sizeof(orig_set), &orig_set) == 0);
     CPU_ZERO(&set0);
     CPU_SET(0, &set0);
     sched_setaffinity(0, sizeof(set0), &set0);
@@ -616,10 +618,14 @@ static void cmd_step(double budget_seconds) {
         uint32_t w_est = choose_pip_w(M);
         uint32_t d_est = (uint32_t)((BLOCK_SIZE + w_est - 1) / w_est);
         double est_proof_muls = (double)d_est * ((double)M + 2.0 * (double)(1U << w_est));
-        double est_proof_sec = (est_proof_muls / prove_muls_per_sec) * 1.15;
+        double est_proof_sec = (est_proof_muls / prove_muls_per_sec) * 1.5 + 10.0;
         if (total_elapsed + est_proof_sec >= budget_seconds) break;
     }
     double sqr_dt = now_sec() - sqr_t0;
+
+    if (has_orig_affinity) {
+        sched_setaffinity(0, sizeof(orig_set), &orig_set);
+    }
 
     uint64_t T_window = M * BLOCK_SIZE;
     uint64_t T_total = T_prev + T_window;
@@ -638,6 +644,7 @@ static void cmd_step(double budget_seconds) {
            threads, (unsigned long long)T_window, (T_window / sqr_dt) / 1e6, sqr_dt, pr_dt);
 
     FILE *fs = fopen("state.json", "w");
+    if (!fs) { perror("fopen state.json"); exit(1); }
     fprintf(fs, "{\n  \"T_total\": %llu,\n  \"T_window\": %llu,\n  \"x_start\": \"%s\",\n  \"y\": \"%s\",\n  \"pi\": \"%s\"\n}\n",
             (unsigned long long)T_total, (unsigned long long)T_window, sx_prev, sy_new, spi);
     fclose(fs);
@@ -646,6 +653,7 @@ static void cmd_step(double budget_seconds) {
     BN_bn2binpad(y_std, y_bin, MOD_BYTES);
     BN_bn2binpad(pi, pi_bin, MOD_BYTES);
     FILE *fe = fopen("epoch.bin", "ab");
+    if (!fe) { perror("fopen epoch.bin"); exit(1); }
     fwrite(&T_total, sizeof(uint64_t), 1, fe);
     fwrite(y_bin, 1, MOD_BYTES, fe);
     fwrite(pi_bin, 1, MOD_BYTES, fe);

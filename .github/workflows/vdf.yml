@@ -8,7 +8,7 @@ on:
         required: false
         default: '1'
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '17 * * * *'
 
 permissions:
   contents: write
@@ -35,8 +35,12 @@ jobs:
           if [ -z "$HAS_IFMA" ] && [ "$ATTEMPT" -lt 3 ]; then
             NEXT_ATTEMPT=$((ATTEMPT + 1))
             echo "Non-IFMA runner detected; re-triggering attempt $NEXT_ATTEMPT..."
-            gh workflow run vdf.yml -R "${{ github.repository }}" -f attempt="$NEXT_ATTEMPT"
-            echo "skip=true" >> "$GITHUB_OUTPUT"
+            if gh workflow run vdf.yml -R "${{ github.repository }}" -f attempt="$NEXT_ATTEMPT"; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "Re-trigger failed; continuing on current runner."
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -68,10 +72,10 @@ jobs:
             ./vdf init "${{ github.repository }}:vdf-genesis-v1"
           fi
 
-      - name: Advance VDF (dynamic 5h53m budget) and verify proof
+      - name: Advance VDF (dynamic 5h55m budget) and verify proof
         if: steps.silicon.outputs.skip != 'true'
         run: |
-          ./vdf step 21180 | tee -a "$GITHUB_STEP_SUMMARY"
+          ./vdf step 21300 | tee -a "$GITHUB_STEP_SUMMARY"
           ./vdf verify | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Commit state and epoch record
@@ -80,12 +84,30 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add genesis.json state.json epoch.bin
-          git commit -m "VDF T=$(grep -oE '[0-9]+' state.json | head -n1)"
-          git pull --rebase
-          git push
+          if ! git diff --cached --quiet; then
+            git commit -m "VDF T=$(grep -oE '[0-9]+' state.json | head -n1)"
+            for i in 1 2 3 4 5; do
+              if git pull --rebase && git push; then
+                break
+              fi
+              echo "Push attempt $i failed; retrying in 5s..."
+              sleep 5
+              if [ "$i" -eq 5 ]; then
+                exit 1
+              fi
+            done
+          fi
 
       - name: Chain next 6h run
-        if: success() && steps.silicon.outputs.skip != 'true'
+        if: always() && steps.silicon.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh workflow run vdf.yml -R "${{ github.repository }}" -f attempt=1
+        run: |
+          for i in 1 2 3; do
+            if gh workflow run vdf.yml -R "${{ github.repository }}" -f attempt=1; then
+              exit 0
+            fi
+            echo "Chain trigger attempt $i failed; retrying in 5s..."
+            sleep 5
+          done
+          exit 1

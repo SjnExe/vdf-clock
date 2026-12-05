@@ -1,0 +1,74 @@
+name: CI Verification & Auto-Tune Smoke Test
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install OpenSSL headers and compile GCC + Clang
+        run: |
+          if [ ! -f /usr/include/openssl/bn.h ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
+          fi
+          gcc -O3 -Wall -Wextra -Werror -march=native -flto -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
+          clang -O3 -Wall -Wextra -Werror -march=native -flto -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_clang"
+
+      - name: Verify existing chain state
+        run: |
+          "$RUNNER_TEMP/vdf_gcc" verify
+          "$RUNNER_TEMP/vdf_clang" verify
+
+      - name: Auto-select compiler & kernel and run 60s OS-isolated E2E step + verify
+        run: |
+          CPU_MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
+          echo "CPU: $CPU_MODEL"
+          OUT_GCC=$("$RUNNER_TEMP/vdf_gcc" bench)
+          OUT_CLANG=$("$RUNNER_TEMP/vdf_clang" bench)
+          echo "$OUT_GCC"
+          echo "$OUT_CLANG"
+
+          GCC_K=$(echo "$OUT_GCC" | sed -n 's/.*BEST_KERNEL=\([^ ]*\).*/\1/p')
+          GCC_MS=$(echo "$OUT_GCC" | sed -n 's/.*BEST_MS=\([0-9.]*\).*/\1/p')
+          CLANG_K=$(echo "$OUT_CLANG" | sed -n 's/.*BEST_KERNEL=\([^ ]*\).*/\1/p')
+          CLANG_MS=$(echo "$OUT_CLANG" | sed -n 's/.*BEST_MS=\([0-9.]*\).*/\1/p')
+          USE_CLANG=$(awk -v g="${GCC_MS:-0}" -v c="${CLANG_MS:-0}" 'BEGIN { print (c > g) ? 1 : 0 }')
+          if [ "$USE_CLANG" -eq 1 ]; then
+            BEST_BIN="$RUNNER_TEMP/vdf_clang"; BEST_K="$CLANG_K"; BEST_COMP="clang"; BEST_MS="$CLANG_MS"
+          else
+            BEST_BIN="$RUNNER_TEMP/vdf_gcc"; BEST_K="$GCC_K"; BEST_COMP="gcc"; BEST_MS="$GCC_MS"
+          fi
+          echo "Selected: $BEST_COMP / $BEST_K ($BEST_MS M/s)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          WORK="$RUNNER_TEMP/e2e_work"
+          mkdir -p "$WORK"
+          cp genesis.json state.json epoch.bin "$WORK/"
+          pushd "$WORK" >/dev/null
+
+          ALL_CPUS="0-$(( $(nproc) - 1 ))"
+          SIB=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list 2>/dev/null || echo "0")
+          OTHER_CPUS=$(python3 -c "import sys,os; sib=set(); [sib.update(range(int(p.split('-')[0]),int(p.split('-')[1])+1) if '-' in p else [int(p)]) for p in sys.argv[1].replace(',',' ').split() if p]; print(' '.join(str(c) for c in range(os.cpu_count() or 4) if c not in sib) or '1')" "$SIB" 2>/dev/null || echo "1")
+          sudo systemctl set-property --runtime user.slice AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime system.slice AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime init.scope AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
+
+          sudo systemd-run --quiet --wait --pipe --collect --working-directory="$WORK" \
+            -p Slice=vdf.slice -p AllowedCPUs="$ALL_CPUS" \
+            -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=50 \
+            "$BEST_BIN" step 60 "$BEST_K" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          sudo systemctl set-property --runtime user.slice AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime system.slice AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime init.scope AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
+
+          "$BEST_BIN" verify | tee -a "$GITHUB_STEP_SUMMARY"
+          popd >/dev/null

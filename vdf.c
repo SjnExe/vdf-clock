@@ -1,13 +1,15 @@
-// Compile: cc -O3 -march=native -flto -fopenmp vdf.c -lcrypto -o vdf
+// Compile (Clang/GCC): cc -O3 -march=native -flto -pthread vdf.c -lcrypto -o vdf
 #define _GNU_SOURCE
-#include <omp.h>
 #include <openssl/bn.h>
 #include <openssl/evp.h>
+#include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -20,7 +22,6 @@
 #define MOD_HEX 512
 #define BLOCK_SIZE 32768ULL
 #define MAX_PIP_W 17
-#define MAX_PIP_BUCKETS (1 << MAX_PIP_W)
 #define LIMBS52 40
 #define MASK52 0x000fffffffffffffULL
 
@@ -34,6 +35,15 @@ static uint64_t mont_inv64(uint64_t n0) {
     uint64_t inv = n0;
     for (int i = 0; i < 6; i++) inv *= 2 - n0 * inv;
     return ~inv + 1;
+}
+
+static void *xalloc_aligned(size_t align, size_t size) {
+    void *p = NULL;
+    if (posix_memalign(&p, align, size) != 0) {
+        perror("posix_memalign");
+        exit(1);
+    }
+    return p;
 }
 
 static void bn_to_hex512(char out[MOD_HEX + 1], const BIGNUM *bn) {
@@ -78,6 +88,28 @@ static void derive_challenge_prime(BIGNUM *l, const char *sN, const char *sx,
     while (!BN_check_prime(l, ctx, NULL)) {
         BN_add_word(l, 2);
     }
+}
+
+static int verify_proof_internal(const BIGNUM *N, const BIGNUM *x, const BIGNUM *y,
+                                 const BIGNUM *pi, const char *sN, const char *sx,
+                                 const char *sy, uint64_t T, BN_CTX *ctx) {
+    if (T == 0) return 1;
+    BIGNUM *l = BN_new(), *r = BN_new(), *two = BN_new(), *exp = BN_new();
+    BIGNUM *lhs = BN_new(), *rhs = BN_new();
+
+    derive_challenge_prime(l, sN, sx, sy, T, ctx);
+    BN_set_word(two, 2);
+    BN_set_word(exp, T);
+    BN_mod_exp(r, two, exp, l, ctx);
+
+    BN_mod_exp(lhs, pi, l, N, ctx);
+    BN_mod_exp(rhs, x, r, N, ctx);
+    BN_mod_mul(lhs, lhs, rhs, N, ctx);
+
+    int ok = (BN_cmp(lhs, y) == 0);
+    BN_free(l); BN_free(r); BN_free(two); BN_free(exp);
+    BN_free(lhs); BN_free(rhs);
+    return ok;
 }
 
 static int has_small_factor(const BIGNUM *N) {
@@ -136,11 +168,13 @@ static void cmd_init(const char *seed) {
     bn_to_hex512(sx0, x0);
 
     FILE *fg = fopen("genesis.json", "w");
+    if (!fg) { perror("fopen genesis.json"); exit(1); }
     fprintf(fg, "{\n  \"algorithm\": \"Wesolowski-RSA-UFO-2048\",\n  \"seed\": \"%s\",\n  \"N\": \"%s\",\n  \"x0\": \"%s\"\n}\n",
             seed, sN, sx0);
     fclose(fg);
 
     FILE *fs = fopen("state.json", "w");
+    if (!fs) { perror("fopen state.json"); exit(1); }
     fprintf(fs, "{\n  \"T_total\": 0,\n  \"T_window\": 0,\n  \"x_start\": \"%s\",\n  \"y\": \"%s\",\n  \"pi\": \"%0*d1\"\n}\n",
             sx0, sx0, MOD_HEX - 1, 0);
     fclose(fs);
@@ -148,10 +182,7 @@ static void cmd_init(const char *seed) {
     FILE *fe = fopen("epoch.bin", "wb");
     if (fe) fclose(fe);
 
-    BN_free(N);
-    BN_free(x0);
-    BN_free(g);
-    BN_CTX_free(ctx);
+    BN_free(N); BN_free(x0); BN_free(g); BN_CTX_free(ctx);
 }
 
 static int read_json_field(const char *path, const char *key, char *out, size_t max) {
@@ -182,7 +213,7 @@ static int read_json_field(const char *path, const char *key, char *out, size_t 
 }
 
 /* =========================================================================
- * Zero-Load Register-Pinned AVX-512 IFMA Squaring Kernel (x86_64 Zen4/5/Xeon)
+ * AVX-512 IFMA Squaring & Multiplication Kernels (x86_64 Zen4/5/Xeon)
  * ========================================================================= */
 #if defined(__x86_64__)
 static void bn_to_r52(uint64_t out[48], const BIGNUM *bn) {
@@ -206,6 +237,39 @@ static void r52_to_bn(BIGNUM *bn, const uint64_t in[48]) {
     }
     BN_lebin2bn((const unsigned char *)raw, 34 * 8, bn);
 }
+
+#define CARRY_NORM_FAST() do { \
+    __m512i c0 = _mm512_srli_epi64(t0, 52), c1 = _mm512_srli_epi64(t1, 52); \
+    __m512i c2 = _mm512_srli_epi64(t2, 52), c3 = _mm512_srli_epi64(t3, 52); \
+    __m512i c4 = _mm512_srli_epi64(t4, 52); \
+    t0 = _mm512_and_si512(t0, vmask52); t1 = _mm512_and_si512(t1, vmask52); \
+    t2 = _mm512_and_si512(t2, vmask52); t3 = _mm512_and_si512(t3, vmask52); \
+    t4 = _mm512_and_si512(t4, vmask52); \
+    t4 = _mm512_add_epi64(t4, _mm512_alignr_epi64(c4, c3, 7)); \
+    t3 = _mm512_add_epi64(t3, _mm512_alignr_epi64(c3, c2, 7)); \
+    t2 = _mm512_add_epi64(t2, _mm512_alignr_epi64(c2, c1, 7)); \
+    t1 = _mm512_add_epi64(t1, _mm512_alignr_epi64(c1, c0, 7)); \
+    t0 = _mm512_add_epi64(t0, _mm512_alignr_epi64(c0, zero, 7)); \
+    __m512i or_all = _mm512_or_si512(_mm512_or_si512(t0, t1), \
+                                     _mm512_or_si512(_mm512_or_si512(t2, t3), t4)); \
+    if (__builtin_expect(_mm512_test_epi64_mask(or_all, vnot52) != 0, 0)) { \
+        do { \
+            c0 = _mm512_srli_epi64(t0, 52); c1 = _mm512_srli_epi64(t1, 52); \
+            c2 = _mm512_srli_epi64(t2, 52); c3 = _mm512_srli_epi64(t3, 52); \
+            c4 = _mm512_srli_epi64(t4, 52); \
+            t0 = _mm512_and_si512(t0, vmask52); t1 = _mm512_and_si512(t1, vmask52); \
+            t2 = _mm512_and_si512(t2, vmask52); t3 = _mm512_and_si512(t3, vmask52); \
+            t4 = _mm512_and_si512(t4, vmask52); \
+            t4 = _mm512_add_epi64(t4, _mm512_alignr_epi64(c4, c3, 7)); \
+            t3 = _mm512_add_epi64(t3, _mm512_alignr_epi64(c3, c2, 7)); \
+            t2 = _mm512_add_epi64(t2, _mm512_alignr_epi64(c2, c1, 7)); \
+            t1 = _mm512_add_epi64(t1, _mm512_alignr_epi64(c1, c0, 7)); \
+            t0 = _mm512_add_epi64(t0, _mm512_alignr_epi64(c0, zero, 7)); \
+            or_all = _mm512_or_si512(_mm512_or_si512(t0, t1), \
+                                     _mm512_or_si512(_mm512_or_si512(t2, t3), t4)); \
+        } while (_mm512_test_epi64_mask(or_all, vnot52)); \
+    } \
+} while (0)
 
 #define CIOS_PAIR(areg, idx0, idx1) do { \
     __m512i vai0 = _mm512_permutexvar_epi64(idx0, areg); \
@@ -270,8 +334,8 @@ static void r52_to_bn(BIGNUM *bn, const uint64_t in[48]) {
     t4 = _mm512_madd52hi_epu64(t4, vm1, n4); \
 } while (0)
 
-__attribute__((target("avx512f,avx512ifma,avx512vl")))
-static void ifma_sqr_steps(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
+__attribute__((noinline, target("avx512f,avx512ifma,avx512vl")))
+static void ifma_sqr_or_norm(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
     __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
     __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
     __m512i n4 = _mm512_load_si512(N + 32);
@@ -299,33 +363,332 @@ static void ifma_sqr_steps(uint64_t a[48], const uint64_t N[48], uint64_t inv52,
         CIOS_PAIR(a3, idx4, idx5); CIOS_PAIR(a3, idx6, idx7);
         CIOS_PAIR(a4, idx0, idx1); CIOS_PAIR(a4, idx2, idx3);
         CIOS_PAIR(a4, idx4, idx5); CIOS_PAIR(a4, idx6, idx7);
-
-        do {
-            __m512i c0 = _mm512_srli_epi64(t0, 52), c1 = _mm512_srli_epi64(t1, 52);
-            __m512i c2 = _mm512_srli_epi64(t2, 52), c3 = _mm512_srli_epi64(t3, 52);
-            __m512i c4 = _mm512_srli_epi64(t4, 52);
-            t0 = _mm512_and_si512(t0, vmask52); t1 = _mm512_and_si512(t1, vmask52);
-            t2 = _mm512_and_si512(t2, vmask52); t3 = _mm512_and_si512(t3, vmask52);
-            t4 = _mm512_and_si512(t4, vmask52);
-            t4 = _mm512_add_epi64(t4, _mm512_alignr_epi64(c4, c3, 7));
-            t3 = _mm512_add_epi64(t3, _mm512_alignr_epi64(c3, c2, 7));
-            t2 = _mm512_add_epi64(t2, _mm512_alignr_epi64(c2, c1, 7));
-            t1 = _mm512_add_epi64(t1, _mm512_alignr_epi64(c1, c0, 7));
-            t0 = _mm512_add_epi64(t0, _mm512_alignr_epi64(c0, zero, 7));
-        } while (_mm512_test_epi64_mask(t0, vnot52) | _mm512_test_epi64_mask(t1, vnot52) |
-                 _mm512_test_epi64_mask(t2, vnot52) | _mm512_test_epi64_mask(t3, vnot52) |
-                 _mm512_test_epi64_mask(t4, vnot52));
-
+        CARRY_NORM_FAST();
         a0 = t0; a1 = t1; a2 = t2; a3 = t3; a4 = t4;
     }
     _mm512_store_si512(a + 0, a0); _mm512_store_si512(a + 8, a1);
     _mm512_store_si512(a + 16, a2); _mm512_store_si512(a + 24, a3);
     _mm512_store_si512(a + 32, a4);
 }
+
+#define CIOS_MEM_STEP(i) do { \
+    __m512i vai = _mm512_set1_epi64((long long)amem[i]); \
+    t0 = _mm512_madd52lo_epu64(t0, vai, a0); \
+    __m512i vm = _mm512_madd52lo_epu64(zero, t0, vinv); \
+    t1 = _mm512_madd52lo_epu64(t1, vai, a1); \
+    t2 = _mm512_madd52lo_epu64(t2, vai, a2); \
+    t3 = _mm512_madd52lo_epu64(t3, vai, a3); \
+    t4 = _mm512_madd52lo_epu64(t4, vai, a4); \
+    vm = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vm)); \
+    t0 = _mm512_madd52lo_epu64(t0, vm, n0); \
+    __m512i vc = _mm512_maskz_srli_epi64(0x01, t0, 52); \
+    t1 = _mm512_madd52lo_epu64(t1, vm, n1); \
+    t2 = _mm512_madd52lo_epu64(t2, vm, n2); \
+    t3 = _mm512_madd52lo_epu64(t3, vm, n3); \
+    t4 = _mm512_madd52lo_epu64(t4, vm, n4); \
+    t0 = _mm512_alignr_epi64(t1, t0, 1); \
+    t0 = _mm512_add_epi64(t0, vc); \
+    t0 = _mm512_madd52hi_epu64(t0, vai, a0); \
+    t0 = _mm512_madd52hi_epu64(t0, vm, n0); \
+    t1 = _mm512_alignr_epi64(t2, t1, 1); \
+    t2 = _mm512_alignr_epi64(t3, t2, 1); \
+    t3 = _mm512_alignr_epi64(t4, t3, 1); \
+    t4 = _mm512_alignr_epi64(zero, t4, 1); \
+    t1 = _mm512_madd52hi_epu64(t1, vai, a1); \
+    t2 = _mm512_madd52hi_epu64(t2, vai, a2); \
+    t3 = _mm512_madd52hi_epu64(t3, vai, a3); \
+    t4 = _mm512_madd52hi_epu64(t4, vai, a4); \
+    t1 = _mm512_madd52hi_epu64(t1, vm, n1); \
+    t2 = _mm512_madd52hi_epu64(t2, vm, n2); \
+    t3 = _mm512_madd52hi_epu64(t3, vm, n3); \
+    t4 = _mm512_madd52hi_epu64(t4, vm, n4); \
+} while (0)
+
+__attribute__((noinline, target("avx512f,avx512ifma,avx512vl")))
+static void ifma_sqr_mem_pair(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
+    __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
+    __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
+    __m512i n4 = _mm512_load_si512(N + 32);
+    __m512i a0 = _mm512_load_si512(a + 0), a1 = _mm512_load_si512(a + 8);
+    __m512i a2 = _mm512_load_si512(a + 16), a3 = _mm512_load_si512(a + 24);
+    __m512i a4 = _mm512_load_si512(a + 32);
+    __m512i vinv = _mm512_set1_epi64((long long)inv52);
+    __m512i vmask52 = _mm512_set1_epi64((long long)MASK52);
+    __m512i vnot52 = _mm512_set1_epi64((long long)~MASK52);
+    __m512i zero = _mm512_setzero_si512();
+    uint64_t amem[40] __attribute__((aligned(64)));
+    _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
+    _mm512_store_si512(amem + 16, a2); _mm512_store_si512(amem + 24, a3);
+    _mm512_store_si512(amem + 32, a4);
+
+    for (uint64_t s = 0; s < steps; s++) {
+        __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
+        for (int i = 0; i < 40; i += 2) {
+            CIOS_MEM_STEP(i);
+            CIOS_MEM_STEP(i + 1);
+        }
+        CARRY_NORM_FAST();
+        a0 = t0; a1 = t1; a2 = t2; a3 = t3; a4 = t4;
+        _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
+        _mm512_store_si512(amem + 16, a2); _mm512_store_si512(amem + 24, a3);
+        _mm512_store_si512(amem + 32, a4);
+    }
+    _mm512_store_si512(a + 0, a0); _mm512_store_si512(a + 8, a1);
+    _mm512_store_si512(a + 16, a2); _mm512_store_si512(a + 24, a3);
+    _mm512_store_si512(a + 32, a4);
+}
+
+#define EVEX_1TO8_PIPE_STEP(disp) do { \
+    __asm__ ( \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a0], %[t0]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a1], %[t1]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a2], %[t2]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a3], %[t3]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a4], %[t4]\n\t" \
+        : [t0] "+v"(t0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4) \
+        : [amem] "r"(ap), "m"(*(const uint64_t (*)[8])ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4) \
+    ); \
+    __m512i vm = _mm512_madd52lo_epu64(zero, t0, vinv); \
+    vm = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vm)); \
+    t0 = _mm512_madd52lo_epu64(t0, vm, n0); \
+    __m512i vc = _mm512_maskz_srli_epi64(0x01, t0, 52); \
+    t1 = _mm512_madd52lo_epu64(t1, vm, n1); \
+    t2 = _mm512_madd52lo_epu64(t2, vm, n2); \
+    t3 = _mm512_madd52lo_epu64(t3, vm, n3); \
+    t4 = _mm512_madd52lo_epu64(t4, vm, n4); \
+    __m512i s0 = _mm512_alignr_epi64(t1, t0, 1); \
+    t1 = _mm512_alignr_epi64(t2, t1, 1); \
+    t2 = _mm512_alignr_epi64(t3, t2, 1); \
+    t3 = _mm512_alignr_epi64(t4, t3, 1); \
+    t4 = _mm512_alignr_epi64(zero, t4, 1); \
+    __asm__ ( \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a0], %[s0]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a1], %[t1]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a2], %[t2]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a3], %[t3]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a4], %[t4]\n\t" \
+        : [s0] "+v"(s0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4) \
+        : [amem] "r"(ap), "m"(*(const uint64_t (*)[8])ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4) \
+    ); \
+    s0 = _mm512_madd52hi_epu64(s0, vm, n0); \
+    t1 = _mm512_madd52hi_epu64(t1, vm, n1); \
+    t2 = _mm512_madd52hi_epu64(t2, vm, n2); \
+    t3 = _mm512_madd52hi_epu64(t3, vm, n3); \
+    t4 = _mm512_madd52hi_epu64(t4, vm, n4); \
+    t0 = _mm512_add_epi64(s0, vc); \
+} while (0)
+
+__attribute__((noinline, target("avx512f,avx512ifma,avx512vl")))
+static void ifma_sqr_evex_u8_pipe(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
+    __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
+    __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
+    __m512i n4 = _mm512_load_si512(N + 32);
+    __m512i a0 = _mm512_load_si512(a + 0), a1 = _mm512_load_si512(a + 8);
+    __m512i a2 = _mm512_load_si512(a + 16), a3 = _mm512_load_si512(a + 24);
+    __m512i a4 = _mm512_load_si512(a + 32);
+    __m512i vinv = _mm512_set1_epi64((long long)inv52);
+    __m512i vmask52 = _mm512_set1_epi64((long long)MASK52);
+    __m512i vnot52 = _mm512_set1_epi64((long long)~MASK52);
+    __m512i zero = _mm512_setzero_si512();
+    uint64_t amem[40] __attribute__((aligned(64)));
+    _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
+    _mm512_store_si512(amem + 16, a2); _mm512_store_si512(amem + 24, a3);
+    _mm512_store_si512(amem + 32, a4);
+
+    for (uint64_t s = 0; s < steps; s++) {
+        __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
+        for (int i = 0; i < 40; i += 8) {
+            const uint64_t *ap = &amem[i];
+            __asm__ volatile("" : : "m"(*(const uint64_t (*)[40])amem));
+            EVEX_1TO8_PIPE_STEP(0); EVEX_1TO8_PIPE_STEP(8);
+            EVEX_1TO8_PIPE_STEP(16); EVEX_1TO8_PIPE_STEP(24);
+            EVEX_1TO8_PIPE_STEP(32); EVEX_1TO8_PIPE_STEP(40);
+            EVEX_1TO8_PIPE_STEP(48); EVEX_1TO8_PIPE_STEP(56);
+        }
+        CARRY_NORM_FAST();
+        a0 = t0; a1 = t1; a2 = t2; a3 = t3; a4 = t4;
+        _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
+        _mm512_store_si512(amem + 16, a2); _mm512_store_si512(amem + 24, a3);
+        _mm512_store_si512(amem + 32, a4);
+    }
+    _mm512_store_si512(a + 0, a0); _mm512_store_si512(a + 8, a1);
+    _mm512_store_si512(a + 16, a2); _mm512_store_si512(a + 24, a3);
+    _mm512_store_si512(a + 32, a4);
+}
+
+__attribute__((noinline, target("avx512f,avx512ifma,avx512vl")))
+static void ifma_sqr_evex_u40_pipe(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
+    __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
+    __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
+    __m512i n4 = _mm512_load_si512(N + 32);
+    __m512i a0 = _mm512_load_si512(a + 0), a1 = _mm512_load_si512(a + 8);
+    __m512i a2 = _mm512_load_si512(a + 16), a3 = _mm512_load_si512(a + 24);
+    __m512i a4 = _mm512_load_si512(a + 32);
+    __m512i vinv = _mm512_set1_epi64((long long)inv52);
+    __m512i vmask52 = _mm512_set1_epi64((long long)MASK52);
+    __m512i vnot52 = _mm512_set1_epi64((long long)~MASK52);
+    __m512i zero = _mm512_setzero_si512();
+    uint64_t amem[40] __attribute__((aligned(64)));
+    _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
+    _mm512_store_si512(amem + 16, a2); _mm512_store_si512(amem + 24, a3);
+    _mm512_store_si512(amem + 32, a4);
+
+    for (uint64_t s = 0; s < steps; s++) {
+        __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
+        #define U8_BLK(base) do { \
+            const uint64_t *ap = &amem[base]; \
+            __asm__ volatile("" : : "m"(*(const uint64_t (*)[40])amem)); \
+            EVEX_1TO8_PIPE_STEP(0); EVEX_1TO8_PIPE_STEP(8); \
+            EVEX_1TO8_PIPE_STEP(16); EVEX_1TO8_PIPE_STEP(24); \
+            EVEX_1TO8_PIPE_STEP(32); EVEX_1TO8_PIPE_STEP(40); \
+            EVEX_1TO8_PIPE_STEP(48); EVEX_1TO8_PIPE_STEP(56); \
+        } while (0)
+        U8_BLK(0); U8_BLK(8); U8_BLK(16); U8_BLK(24); U8_BLK(32);
+        #undef U8_BLK
+        CARRY_NORM_FAST();
+        a0 = t0; a1 = t1; a2 = t2; a3 = t3; a4 = t4;
+        _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
+        _mm512_store_si512(amem + 16, a2); _mm512_store_si512(amem + 24, a3);
+        _mm512_store_si512(amem + 32, a4);
+    }
+    _mm512_store_si512(a + 0, a0); _mm512_store_si512(a + 8, a1);
+    _mm512_store_si512(a + 16, a2); _mm512_store_si512(a + 24, a3);
+    _mm512_store_si512(a + 32, a4);
+}
+
+__attribute__((target("avx512f,avx512ifma,avx512vl")))
+static void ifma_mul_evex(uint64_t r[40], const uint64_t a[40], const uint64_t b[40],
+                          const uint64_t N[48], uint64_t inv52) {
+    __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
+    __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
+    __m512i n4 = _mm512_load_si512(N + 32);
+    __m512i b0 = _mm512_loadu_si512(b + 0), b1 = _mm512_loadu_si512(b + 8);
+    __m512i b2 = _mm512_loadu_si512(b + 16), b3 = _mm512_loadu_si512(b + 24);
+    __m512i b4 = _mm512_loadu_si512(b + 32);
+    __m512i vinv = _mm512_set1_epi64((long long)inv52);
+    __m512i vmask52 = _mm512_set1_epi64((long long)MASK52);
+    __m512i vnot52 = _mm512_set1_epi64((long long)~MASK52);
+    __m512i zero = _mm512_setzero_si512();
+    __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
+
+    for (int i = 0; i < 40; i += 8) {
+        const uint64_t *ap = &a[i];
+        #define MUL_STEP(disp) do { \
+            __asm__ ( \
+                "vpmadd52luq " #disp "(%[ap])%{1to8%}, %[b0], %[t0]\n\t" \
+                "vpmadd52luq " #disp "(%[ap])%{1to8%}, %[b1], %[t1]\n\t" \
+                "vpmadd52luq " #disp "(%[ap])%{1to8%}, %[b2], %[t2]\n\t" \
+                "vpmadd52luq " #disp "(%[ap])%{1to8%}, %[b3], %[t3]\n\t" \
+                "vpmadd52luq " #disp "(%[ap])%{1to8%}, %[b4], %[t4]\n\t" \
+                : [t0] "+v"(t0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4) \
+                : [ap] "r"(ap), "m"(*(const uint64_t (*)[8])ap), [b0] "v"(b0), [b1] "v"(b1), [b2] "v"(b2), [b3] "v"(b3), [b4] "v"(b4) \
+            ); \
+            __m512i vm = _mm512_madd52lo_epu64(zero, t0, vinv); \
+            vm = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vm)); \
+            t0 = _mm512_madd52lo_epu64(t0, vm, n0); \
+            __m512i vc = _mm512_maskz_srli_epi64(0x01, t0, 52); \
+            t1 = _mm512_madd52lo_epu64(t1, vm, n1); \
+            t2 = _mm512_madd52lo_epu64(t2, vm, n2); \
+            t3 = _mm512_madd52lo_epu64(t3, vm, n3); \
+            t4 = _mm512_madd52lo_epu64(t4, vm, n4); \
+            __m512i s0 = _mm512_alignr_epi64(t1, t0, 1); \
+            t1 = _mm512_alignr_epi64(t2, t1, 1); \
+            t2 = _mm512_alignr_epi64(t3, t2, 1); \
+            t3 = _mm512_alignr_epi64(t4, t3, 1); \
+            t4 = _mm512_alignr_epi64(zero, t4, 1); \
+            __asm__ ( \
+                "vpmadd52huq " #disp "(%[ap])%{1to8%}, %[b0], %[s0]\n\t" \
+                "vpmadd52huq " #disp "(%[ap])%{1to8%}, %[b1], %[t1]\n\t" \
+                "vpmadd52huq " #disp "(%[ap])%{1to8%}, %[b2], %[t2]\n\t" \
+                "vpmadd52huq " #disp "(%[ap])%{1to8%}, %[b3], %[t3]\n\t" \
+                "vpmadd52huq " #disp "(%[ap])%{1to8%}, %[b4], %[t4]\n\t" \
+                : [s0] "+v"(s0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4) \
+                : [ap] "r"(ap), "m"(*(const uint64_t (*)[8])ap), [b0] "v"(b0), [b1] "v"(b1), [b2] "v"(b2), [b3] "v"(b3), [b4] "v"(b4) \
+            ); \
+            s0 = _mm512_madd52hi_epu64(s0, vm, n0); \
+            t1 = _mm512_madd52hi_epu64(t1, vm, n1); \
+            t2 = _mm512_madd52hi_epu64(t2, vm, n2); \
+            t3 = _mm512_madd52hi_epu64(t3, vm, n3); \
+            t4 = _mm512_madd52hi_epu64(t4, vm, n4); \
+            t0 = _mm512_add_epi64(s0, vc); \
+        } while (0)
+        MUL_STEP(0); MUL_STEP(8); MUL_STEP(16); MUL_STEP(24);
+        MUL_STEP(32); MUL_STEP(40); MUL_STEP(48); MUL_STEP(56);
+        #undef MUL_STEP
+    }
+    CARRY_NORM_FAST();
+    _mm512_storeu_si512(r + 0, t0); _mm512_storeu_si512(r + 8, t1);
+    _mm512_storeu_si512(r + 16, t2); _mm512_storeu_si512(r + 24, t3);
+    _mm512_storeu_si512(r + 32, t4);
+}
+
+typedef void (*ifma_sqr_fn)(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps);
+
+typedef struct {
+    const char *name;
+    ifma_sqr_fn fn;
+} sqr_candidate_t;
+
+static const sqr_candidate_t IFMA_CANDIDATES[] = {
+    {"ifma_or_norm", ifma_sqr_or_norm},
+    {"ifma_mem_pair", ifma_sqr_mem_pair},
+    {"ifma_evex_u8_pipe", ifma_sqr_evex_u8_pipe},
+    {"ifma_evex_u40_pipe", ifma_sqr_evex_u40_pipe},
+};
+#define NUM_IFMA_CANDS ((int)(sizeof(IFMA_CANDIDATES) / sizeof(IFMA_CANDIDATES[0])))
+
+static const sqr_candidate_t *select_best_ifma_kernel(const char *requested, const BIGNUM *N,
+                                                      const BIGNUM *x0, const uint64_t N52[48],
+                                                      uint64_t inv52, BN_CTX *ctx,
+                                                      double *out_best_ms, int verbose) {
+    if (requested && strcmp(requested, "auto") != 0) {
+        for (int i = 0; i < NUM_IFMA_CANDS; i++) {
+            if (strcmp(requested, IFMA_CANDIDATES[i].name) == 0) {
+                if (out_best_ms) *out_best_ms = 0.0;
+                return &IFMA_CANDIDATES[i];
+            }
+        }
+    }
+
+    const uint64_t chk = 1000, bench = 200000;
+    BIGNUM *ref = BN_dup(x0), *bnR52 = BN_new(), *bnR52inv = BN_new(), *bnX52 = BN_new(), *y = BN_new();
+    for (uint64_t s = 0; s < chk; s++) BN_mod_sqr(ref, ref, N, ctx);
+    BN_set_bit(bnR52, 2080);
+    BN_mod_inverse(bnR52inv, bnR52, N, ctx);
+    BN_mod_mul(bnX52, x0, bnR52, N, ctx);
+
+    uint64_t X52[48] __attribute__((aligned(64))) = {0};
+    const sqr_candidate_t *best = &IFMA_CANDIDATES[0];
+    double best_rate = -1.0;
+
+    for (int i = 0; i < NUM_IFMA_CANDS; i++) {
+        bn_to_r52(X52, bnX52);
+        IFMA_CANDIDATES[i].fn(X52, N52, inv52, chk);
+        r52_to_bn(y, X52);
+        BN_mod_mul(y, y, bnR52inv, N, ctx);
+        if (BN_cmp(y, ref) != 0) {
+            if (verbose) printf("  %-20s | FAIL correctness\n", IFMA_CANDIDATES[i].name);
+            continue;
+        }
+        IFMA_CANDIDATES[i].fn(X52, N52, inv52, 20000);
+        double t0 = now_sec();
+        IFMA_CANDIDATES[i].fn(X52, N52, inv52, bench);
+        double dt = now_sec() - t0;
+        double ms = (bench / dt) / 1e6;
+        if (verbose) printf("  %-20s | PASS | %.3f M/s (%.2f ns)\n", IFMA_CANDIDATES[i].name, ms, 1000.0 / ms);
+        if (ms > best_rate) {
+            best_rate = ms;
+            best = &IFMA_CANDIDATES[i];
+        }
+    }
+    if (out_best_ms) *out_best_ms = best_rate;
+    BN_free(ref); BN_free(bnR52); BN_free(bnR52inv); BN_free(bnX52); BN_free(y);
+    return best;
+}
 #endif
 
 /* =========================================================================
- * 4-Core OpenMP Adaptive Pippenger Bucket Prover (Zero-BN Remainder Math)
+ * Multi-Core Pthread Adaptive Pippenger Prover (Lazy-Bitmap + Hardware divq)
  * ========================================================================= */
 static inline int cmp256(const uint64_t r[4], const uint64_t l[4]) {
     if (r[3] != l[3]) return r[3] > l[3] ? 1 : -1;
@@ -384,6 +747,48 @@ static inline void mont_mul256(uint64_t r[4], const uint64_t a[4], const uint64_
 }
 
 static inline uint32_t next_bucket_w(uint64_t r[4], const uint64_t l[4], uint32_t wbits) {
+#if defined(__x86_64__)
+    uint64_t s0 = r[0] << wbits;
+    uint64_t s1 = (r[1] << wbits) | (r[0] >> (64 - wbits));
+    uint64_t s2 = (r[2] << wbits) | (r[1] >> (64 - wbits));
+    uint64_t s3 = (r[3] << wbits) | (r[2] >> (64 - wbits));
+    uint64_t s4 = r[3] >> (64 - wbits);
+
+    uint64_t lo = s3, hi = s4, rem_ignore;
+    __asm__("divq %[d]" : "+a"(lo), "=d"(rem_ignore) : "d"(hi), [d]"r"(l[3]) : "cc");
+    uint64_t q = lo;
+
+    __uint128_t p0 = (__uint128_t)q * l[0];
+    __uint128_t d0 = (__uint128_t)s0 - (uint64_t)p0;
+    uint64_t bw = ((d0 >> 127) & 1) + (uint64_t)(p0 >> 64);
+    r[0] = (uint64_t)d0;
+
+    __uint128_t p1 = (__uint128_t)q * l[1] + bw;
+    __uint128_t d1 = (__uint128_t)s1 - (uint64_t)p1;
+    bw = ((d1 >> 127) & 1) + (uint64_t)(p1 >> 64);
+    r[1] = (uint64_t)d1;
+
+    __uint128_t p2 = (__uint128_t)q * l[2] + bw;
+    __uint128_t d2 = (__uint128_t)s2 - (uint64_t)p2;
+    bw = ((d2 >> 127) & 1) + (uint64_t)(p2 >> 64);
+    r[2] = (uint64_t)d2;
+
+    __uint128_t p3 = (__uint128_t)q * l[3] + bw;
+    __uint128_t d3 = (__uint128_t)s3 - (uint64_t)p3;
+    bw = ((d3 >> 127) & 1) + (uint64_t)(p3 >> 64);
+    r[3] = (uint64_t)d3;
+
+    if ((int64_t)s4 - (int64_t)bw < 0) {
+        q--;
+        uint64_t cy = 0;
+        for (int i = 0; i < 4; i++) {
+            __uint128_t sm = (__uint128_t)r[i] + l[i] + cy;
+            r[i] = (uint64_t)sm;
+            cy = (uint64_t)(sm >> 64);
+        }
+    }
+    return (uint32_t)q;
+#else
     uint32_t u = 0;
     for (uint32_t bit = 0; bit < wbits; bit++) {
         uint64_t top = r[3] >> 63;
@@ -398,18 +803,133 @@ static inline uint32_t next_bucket_w(uint64_t r[4], const uint64_t l[4], uint32_
         }
     }
     return u;
+#endif
 }
 
+/* Minimize total Pippenger muls: D * (M + 2 * 2^w) where D = ceil(BLOCK_SIZE / w) */
 static uint32_t choose_pip_w(uint64_t M) {
-    uint32_t w = 2;
-    while ((1ULL << (w + 1)) <= M && w < MAX_PIP_W) w++;
-    return w;
+    uint32_t best_w = 2;
+    double best_cost = 1e30;
+    for (uint32_t w = 2; w <= MAX_PIP_W; w++) {
+        uint64_t buckets = 1ULL << w;
+        if (buckets > M * 4 && w > 2) break;
+        double d = (double)((BLOCK_SIZE + w - 1) / w);
+        double cost = d * ((double)M + 2.0 * (double)buckets);
+        if (cost < best_cost * 0.995) {
+            best_cost = cost;
+            best_w = w;
+        }
+    }
+    return best_w;
+}
+
+typedef struct {
+    atomic_uint next_d;
+    uint32_t D, w, w0, num_buckets;
+    uint64_t M;
+    uint64_t l_u64[4], l_inv;
+    uint64_t (*rem_base)[4];
+    uint64_t (*pow2_mont)[4];
+#if defined(__x86_64__)
+    int use_ifma;
+    uint64_t (*C52)[40];
+    uint64_t (*D_acc52)[40];
+    const uint64_t *N52;
+    const uint64_t *one52;
+    uint64_t inv52;
+#endif
+    BN_MONT_CTX *mont;
+    BIGNUM **C_bn;
+    BIGNUM *one_m;
+    BIGNUM **D_acc_bn;
+} prover_shared_t;
+
+static void *prover_worker(void *arg) {
+    prover_shared_t *S = (prover_shared_t *)arg;
+#if defined(__x86_64__)
+    if (S->use_ifma) {
+        size_t bsize = sizeof(uint64_t[40]) * (size_t)S->num_buckets;
+        bsize = (bsize + 4095) & ~4095ULL;
+        uint64_t (*buckets)[40] = xalloc_aligned(4096, bsize);
+        uint8_t *used = calloc(S->num_buckets, 1);
+        madvise(buckets, bsize, MADV_HUGEPAGE);
+
+        uint32_t d;
+        while ((d = atomic_fetch_add_explicit(&S->next_d, 1, memory_order_relaxed)) < S->D) {
+            memset(used, 0, S->num_buckets);
+            uint32_t win_bits = (d == 0) ? S->w0 : S->w;
+            for (uint64_t k = 0; k < S->M; k++) {
+                uint64_t r_u64[4];
+                mont_mul256(r_u64, S->rem_base[k], S->pow2_mont[d], S->l_u64, S->l_inv);
+                uint32_t u = next_bucket_w(r_u64, S->l_u64, win_bits);
+                if (u > 0) {
+                    if (!used[u]) {
+                        memcpy(buckets[u], S->C52[k], 40 * sizeof(uint64_t));
+                        used[u] = 1;
+                    } else {
+                        ifma_mul_evex(buckets[u], buckets[u], S->C52[k], S->N52, S->inv52);
+                    }
+                }
+            }
+            uint64_t running[40] __attribute__((aligned(64)));
+            uint64_t dsum[40] __attribute__((aligned(64)));
+            memcpy(running, S->one52, 40 * sizeof(uint64_t));
+            memcpy(dsum, S->one52, 40 * sizeof(uint64_t));
+            int has_run = 0;
+            for (int32_t v = (int32_t)S->num_buckets - 1; v >= 1; v--) {
+                if (used[v]) {
+                    if (!has_run) {
+                        memcpy(running, buckets[v], 40 * sizeof(uint64_t));
+                        has_run = 1;
+                    } else {
+                        ifma_mul_evex(running, running, buckets[v], S->N52, S->inv52);
+                    }
+                }
+                if (has_run) {
+                    ifma_mul_evex(dsum, dsum, running, S->N52, S->inv52);
+                }
+            }
+            memcpy(S->D_acc52[d], dsum, 40 * sizeof(uint64_t));
+        }
+        free(used);
+        free(buckets);
+        return NULL;
+    }
+#endif
+    BN_CTX *pctx = BN_CTX_new();
+    BIGNUM **buckets = malloc(sizeof(BIGNUM *) * S->num_buckets);
+    for (uint32_t v = 1; v < S->num_buckets; v++) buckets[v] = BN_new();
+    uint32_t d;
+    while ((d = atomic_fetch_add_explicit(&S->next_d, 1, memory_order_relaxed)) < S->D) {
+        for (uint32_t v = 1; v < S->num_buckets; v++) BN_copy(buckets[v], S->one_m);
+        uint32_t win_bits = (d == 0) ? S->w0 : S->w;
+        for (uint64_t k = 0; k < S->M; k++) {
+            uint64_t r_u64[4];
+            mont_mul256(r_u64, S->rem_base[k], S->pow2_mont[d], S->l_u64, S->l_inv);
+            uint32_t u = next_bucket_w(r_u64, S->l_u64, win_bits);
+            if (u > 0) BN_mod_mul_montgomery(buckets[u], buckets[u], S->C_bn[k], S->mont, pctx);
+        }
+        BIGNUM *running = BN_dup(S->one_m), *dsum = BN_dup(S->one_m);
+        for (int32_t v = (int32_t)S->num_buckets - 1; v >= 1; v--) {
+            BN_mod_mul_montgomery(running, running, buckets[v], S->mont, pctx);
+            BN_mod_mul_montgomery(dsum, dsum, running, S->mont, pctx);
+        }
+        S->D_acc_bn[d] = dsum;
+        BN_free(running);
+    }
+    for (uint32_t v = 1; v < S->num_buckets; v++) BN_free(buckets[v]);
+    free(buckets);
+    BN_CTX_free(pctx);
+    return NULL;
 }
 
 static void generate_proof_pippenger(BIGNUM *pi_out, const BIGNUM *N, BN_MONT_CTX *mont,
                                      const char *sN, const char *sx, const char *sy,
-                                     BIGNUM **C_mont, uint64_t M, BN_CTX *ctx) {
-    int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
+                                     int use_ifma, uint64_t (*C52)[40], const uint64_t N52[48],
+                                     uint64_t inv52, const uint64_t one52[40],
+                                     const BIGNUM *bnR52inv, BIGNUM **C_bn, uint64_t M,
+                                     int ncpus, BN_CTX *ctx) {
+    (void)N; (void)use_ifma; (void)C52; (void)N52; (void)inv52; (void)one52; (void)bnR52inv;
     cpu_set_t full_set;
     CPU_ZERO(&full_set);
     for (int c = 0; c < ncpus && c < CPU_SETSIZE; c++) CPU_SET(c, &full_set);
@@ -424,105 +944,185 @@ static void generate_proof_pippenger(BIGNUM *pi_out, const BIGNUM *N, BN_MONT_CT
     BIGNUM *l_bn = BN_new(), *two = BN_new(), *exp_b = BN_new(), *step_b = BN_new(), *R256 = BN_new();
     derive_challenge_prime(l_bn, sN, sx, sy, T, ctx);
 
-    uint64_t l_u64[4] = {0};
-    BN_bn2lebinpad(l_bn, (unsigned char *)l_u64, 32);
-    uint64_t l_inv = mont_inv64(l_u64[0]);
+    prover_shared_t S;
+    memset(&S, 0, sizeof(S));
+    atomic_init(&S.next_d, 0);
+    S.D = D; S.w = w; S.w0 = w0; S.num_buckets = num_buckets; S.M = M;
+    BN_bn2lebinpad(l_bn, (unsigned char *)S.l_u64, 32);
+    S.l_inv = mont_inv64(S.l_u64[0]);
 
     BN_set_word(two, 2);
     BN_set_word(exp_b, BLOCK_SIZE);
     BN_mod_exp(step_b, two, exp_b, l_bn, ctx);
 
-    /* Precompute rem_base[k] = 2^((M - 1 - k) * BLOCK_SIZE) mod l once in O(M) */
-    uint64_t (*rem_base)[4] = malloc(sizeof(uint64_t[4]) * (size_t)M);
+    S.rem_base = xalloc_aligned(64, sizeof(uint64_t[4]) * (size_t)M);
     BIGNUM *cur_r = BN_new();
     BN_one(cur_r);
     for (int64_t k = (int64_t)M - 1; k >= 0; k--) {
-        BN_bn2lebinpad(cur_r, (unsigned char *)rem_base[k], 32);
+        BN_bn2lebinpad(cur_r, (unsigned char *)S.rem_base[k], 32);
         if (k > 0) BN_mod_mul(cur_r, cur_r, step_b, l_bn, ctx);
     }
 
-    /* Precompute pow2_mont[d] = (2^bit_offset[d] * 2^256) mod l once in O(D) */
     BN_set_bit(R256, 256);
     BN_nnmod(R256, R256, l_bn, ctx);
-    uint64_t (*pow2_mont)[4] = malloc(sizeof(uint64_t[4]) * (size_t)D);
+    S.pow2_mont = xalloc_aligned(64, sizeof(uint64_t[4]) * (size_t)D);
     BIGNUM *p2 = BN_new();
     for (uint32_t d = 0; d < D; d++) {
         uint32_t bit_offset = (d == 0) ? 0 : (w0 + (d - 1) * w);
         BN_set_word(exp_b, bit_offset);
         BN_mod_exp(p2, two, exp_b, l_bn, ctx);
         BN_mod_mul(p2, p2, R256, l_bn, ctx);
-        BN_bn2lebinpad(p2, (unsigned char *)pow2_mont[d], 32);
+        BN_bn2lebinpad(p2, (unsigned char *)S.pow2_mont[d], 32);
     }
 
-    BIGNUM *one_m = BN_new();
-    BN_one(one_m);
-    BN_to_montgomery(one_m, one_m, mont, ctx);
+    S.mont = mont; S.C_bn = C_bn;
+    S.one_m = BN_new(); BN_one(S.one_m); BN_to_montgomery(S.one_m, S.one_m, mont, ctx);
+    S.D_acc_bn = NULL;
+#if defined(__x86_64__)
+    S.use_ifma = use_ifma;
+    S.C52 = C52; S.N52 = N52; S.inv52 = inv52; S.one52 = one52;
+    if (use_ifma) S.D_acc52 = xalloc_aligned(64, sizeof(uint64_t[40]) * (size_t)D);
+    else
+#endif
+        S.D_acc_bn = malloc(sizeof(BIGNUM *) * (size_t)D);
 
-    BIGNUM **D_acc = malloc(sizeof(BIGNUM *) * (size_t)D);
+    pthread_t *tids = malloc(sizeof(pthread_t) * (size_t)ncpus);
+    for (int t = 1; t < ncpus; t++) pthread_create(&tids[t], NULL, prover_worker, &S);
+    prover_worker(&S);
+    for (int t = 1; t < ncpus; t++) pthread_join(tids[t], NULL);
+    free(tids);
 
-    #pragma omp parallel
+#if defined(__x86_64__)
+    if (use_ifma) {
+        uint64_t pi52[48] __attribute__((aligned(64))) = {0};
+        memcpy(pi52, S.D_acc52[0], 40 * sizeof(uint64_t));
+        for (uint32_t d = 1; d < D; d++) {
+            for (uint32_t s = 0; s < w; s++) ifma_mul_evex(pi52, pi52, pi52, N52, inv52);
+            ifma_mul_evex(pi52, pi52, S.D_acc52[d], N52, inv52);
+        }
+        r52_to_bn(pi_out, pi52);
+        BN_mod_mul(pi_out, pi_out, bnR52inv, N, ctx);
+        free(S.D_acc52);
+    } else
+#endif
     {
-        BN_CTX *pctx = BN_CTX_new();
-        BIGNUM **buckets = malloc(sizeof(BIGNUM *) * num_buckets);
-        for (uint32_t v = 1; v < num_buckets; v++) buckets[v] = BN_new();
-
-        #pragma omp for schedule(dynamic, 1)
-        for (uint32_t d = 0; d < D; d++) {
-            for (uint32_t v = 1; v < num_buckets; v++) BN_copy(buckets[v], one_m);
-            uint32_t win_bits = (d == 0) ? w0 : w;
-
-            for (uint64_t k = 0; k < M; k++) {
-                uint64_t r_u64[4];
-                mont_mul256(r_u64, rem_base[k], pow2_mont[d], l_u64, l_inv);
-                uint32_t u = next_bucket_w(r_u64, l_u64, win_bits);
-                if (u > 0) {
-                    BN_mod_mul_montgomery(buckets[u], buckets[u], C_mont[k], mont, pctx);
-                }
-            }
-
-            BIGNUM *running = BN_dup(one_m);
-            BIGNUM *dsum = BN_dup(one_m);
-            for (int32_t v = (int32_t)num_buckets - 1; v >= 1; v--) {
-                BN_mod_mul_montgomery(running, running, buckets[v], mont, pctx);
-                BN_mod_mul_montgomery(dsum, dsum, running, mont, pctx);
-            }
-            D_acc[d] = dsum;
-            BN_free(running);
+        BIGNUM *pi_m = BN_dup(S.D_acc_bn[0]);
+        BN_free(S.D_acc_bn[0]);
+        for (uint32_t d = 1; d < D; d++) {
+            for (uint32_t s = 0; s < w; s++) BN_mod_mul_montgomery(pi_m, pi_m, pi_m, mont, ctx);
+            BN_mod_mul_montgomery(pi_m, pi_m, S.D_acc_bn[d], mont, ctx);
+            BN_free(S.D_acc_bn[d]);
         }
-
-        for (uint32_t v = 1; v < num_buckets; v++) BN_free(buckets[v]);
-        free(buckets);
-        BN_CTX_free(pctx);
+        BN_from_montgomery(pi_out, pi_m, mont, ctx);
+        BN_free(pi_m);
+        free(S.D_acc_bn);
     }
 
-    BIGNUM *pi_m = BN_dup(D_acc[0]);
-    BN_free(D_acc[0]);
-    for (uint32_t d = 1; d < D; d++) {
-        for (uint32_t s = 0; s < w; s++) {
-            BN_mod_mul_montgomery(pi_m, pi_m, pi_m, mont, ctx);
-        }
-        BN_mod_mul_montgomery(pi_m, pi_m, D_acc[d], mont, ctx);
-        BN_free(D_acc[d]);
-    }
-    free(D_acc);
-    free(pow2_mont);
-    free(rem_base);
-
-    BN_from_montgomery(pi_out, pi_m, mont, ctx);
-
-    BN_free(pi_m);
-    BN_free(one_m);
-    BN_free(p2);
-    BN_free(cur_r);
-    BN_free(R256);
-    BN_free(step_b);
-    BN_free(exp_b);
-    BN_free(two);
-    BN_free(l_bn);
+    BN_free(S.one_m);
+    free(S.pow2_mont);
+    free(S.rem_base);
+    BN_free(p2); BN_free(cur_r); BN_free(R256);
+    BN_free(step_b); BN_free(exp_b); BN_free(two); BN_free(l_bn);
 }
 
-static void cmd_step(double budget_seconds) {
+#if defined(__x86_64__)
+typedef struct {
+    const uint64_t *N52;
+    const uint64_t *seed52;
+    uint64_t inv52;
+    atomic_uint_fast64_t ops;
+    double stop_sec;
+} cal_ifma_t;
+
+static void *cal_ifma_worker(void *arg) {
+    cal_ifma_t *C = (cal_ifma_t *)arg;
+    /* Match real prover memory footprint & next_bucket_w work per mul */
+    const uint32_t nb = 16384;
+    size_t bsz = sizeof(uint64_t[40]) * nb;
+    uint64_t (*bkts)[40] = xalloc_aligned(4096, bsz);
+    for (uint32_t i = 0; i < nb; i++) memcpy(bkts[i], C->seed52, sizeof(uint64_t[40]));
+    uint64_t l[4] = {1, 0, 0, (1ULL << 63) | 12345ULL};
+    uint64_t r[4] = {0x123456789abcdef1ULL, 0x9e3779b97f4a7c15ULL, 0xbf58476d1ce4e5b9ULL, 0x4ULL};
+    uint64_t local = 0, idx = 1;
+    while (now_sec() < C->stop_sec) {
+        for (int i = 0; i < 512; i++) {
+            uint32_t u = next_bucket_w(r, l, 14) & (nb - 1);
+            ifma_mul_evex(bkts[u], bkts[u], bkts[(idx++) & (nb - 1)], C->N52, C->inv52);
+        }
+        local += 512;
+    }
+    free(bkts);
+    atomic_fetch_add(&C->ops, local);
+    return NULL;
+}
+#endif
+
+typedef struct {
+    BN_MONT_CTX *mont;
+    const BIGNUM *seed_m;
+    atomic_uint_fast64_t ops;
+    double stop_sec;
+} cal_bn_t;
+
+static void *cal_bn_worker(void *arg) {
+    cal_bn_t *C = (cal_bn_t *)arg;
+    BN_CTX *pctx = BN_CTX_new();
+    BIGNUM *a = BN_dup(C->seed_m), *b = BN_dup(C->seed_m);
+    uint64_t local = 0;
+    while (now_sec() < C->stop_sec) {
+        for (int i = 0; i < 1000; i++) BN_mod_mul_montgomery(a, a, b, C->mont, pctx);
+        local += 1000;
+    }
+    atomic_fetch_add(&C->ops, local);
+    BN_free(a); BN_free(b); BN_CTX_free(pctx);
+    return NULL;
+}
+
+static void cmd_bench(void) {
+    char sN[MOD_HEX + 1], sx0[MOD_HEX + 1];
+    if (!read_json_field("genesis.json", "N", sN, sizeof(sN)) ||
+        !read_json_field("genesis.json", "x0", sx0, sizeof(sx0))) {
+        fprintf(stderr, "Missing genesis.json\n");
+        exit(1);
+    }
+    BN_CTX *ctx = BN_CTX_new();
+    BIGNUM *N = NULL, *x0 = NULL;
+    BN_hex2bn(&N, sN);
+    BN_hex2bn(&x0, sx0);
+
+    cpu_set_t set0;
+    CPU_ZERO(&set0);
+    CPU_SET(0, &set0);
+    sched_setaffinity(0, sizeof(set0), &set0);
+
+#if defined(__x86_64__)
+    if (__builtin_cpu_supports("avx512ifma")) {
+        uint64_t N52[48] __attribute__((aligned(64))) = {0};
+        bn_to_r52(N52, N);
+        uint64_t inv52 = mont_inv64(N52[0]) & MASK52;
+        double best_ms = 0.0;
+        const sqr_candidate_t *best = select_best_ifma_kernel("auto", N, x0, N52, inv52, ctx, &best_ms, 1);
+        printf("BEST_KERNEL=%s BEST_MS=%.4f\n", best->name, best_ms);
+        BN_free(N); BN_free(x0); BN_CTX_free(ctx);
+        return;
+    }
+#endif
+    BN_MONT_CTX *mont = BN_MONT_CTX_new();
+    BN_MONT_CTX_set(mont, N, ctx);
+    BIGNUM *ym = BN_dup(x0);
+    BN_to_montgomery(ym, ym, mont, ctx);
+    double t0 = now_sec();
+    for (int i = 0; i < 50000; i++) BN_mod_mul_montgomery(ym, ym, ym, mont, ctx);
+    double dt = now_sec() - t0;
+    double ms = (50000.0 / dt) / 1e6;
+    printf("  OpenSSL-BN-MONT      | PASS | %.3f M/s (%.2f ns)\n", ms, 1000.0 / ms);
+    printf("BEST_KERNEL=openssl_bn_mont BEST_MS=%.4f\n", ms);
+    BN_free(ym); BN_MONT_CTX_free(mont); BN_free(N); BN_free(x0); BN_CTX_free(ctx);
+}
+
+static void cmd_step(double budget_seconds, const char *req_kernel) {
     double job_t0 = now_sec();
+    mlockall(MCL_CURRENT | MCL_FUTURE);
 
     char sN[MOD_HEX + 1], sx_prev[MOD_HEX + 1], sT[64];
     if (!read_json_field("genesis.json", "N", sN, sizeof(sN)) ||
@@ -537,78 +1137,117 @@ static void cmd_step(double budget_seconds) {
     BN_hex2bn(&N, sN);
     BN_hex2bn(&x_start, sx_prev);
 
-    BN_MONT_CTX *mont = BN_MONT_CTX_new();
-    BN_MONT_CTX_set(mont, N, ctx);
-
-    BIGNUM *y_mont = BN_dup(x_start);
-    BN_to_montgomery(y_mont, y_mont, mont, ctx);
-
     int use_ifma = 0;
 #if defined(__x86_64__)
     use_ifma = __builtin_cpu_supports("avx512ifma");
 #endif
 
-    int threads = omp_get_max_threads();
-    double cal_t0 = now_sec();
-    uint64_t cal_ops = 0;
-    #pragma omp parallel reduction(+:cal_ops)
-    {
-        BN_CTX *pctx = BN_CTX_new();
-        BIGNUM *a = BN_dup(y_mont), *b = BN_dup(y_mont);
-        while (now_sec() - cal_t0 < 0.25) {
-            for (int i = 0; i < 2000; i++) BN_mod_mul_montgomery(a, a, b, mont, pctx);
-            cal_ops += 2000;
-        }
-        BN_free(a); BN_free(b); BN_CTX_free(pctx);
-    }
-    double prove_muls_per_sec = cal_ops / (now_sec() - cal_t0);
+    int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpus < 1) ncpus = 1;
 
     cpu_set_t orig_set, set0;
     CPU_ZERO(&orig_set);
     int has_orig_affinity = (sched_getaffinity(0, sizeof(orig_set), &orig_set) == 0);
     CPU_ZERO(&set0);
     CPU_SET(0, &set0);
-    sched_setaffinity(0, sizeof(set0), &set0);
 
-    uint64_t T_prev = strtoull(sT, NULL, 10);
-    size_t cap = 65536;
-    BIGNUM **C = malloc(sizeof(BIGNUM *) * cap);
-    uint64_t M = 0;
-
-    BIGNUM *y_std = BN_new();
-
-#if defined(__x86_64__)
     uint64_t N52[48] __attribute__((aligned(64))) = {0};
     uint64_t X52[48] __attribute__((aligned(64))) = {0};
+    uint64_t one52[40] __attribute__((aligned(64))) = {0};
     uint64_t inv52 = 0;
-    BIGNUM *bnR52 = BN_new(), *bnR52inv = BN_new(), *bnX52 = BN_new();
+    BIGNUM *bnR52 = BN_new(), *bnR52inv = BN_new(), *bnX52 = BN_new(), *bnOne = BN_new();
+    BN_MONT_CTX *mont = BN_MONT_CTX_new();
+    BN_MONT_CTX_set(mont, N, ctx);
+    BIGNUM *y_mont = BN_dup(x_start);
+    BN_to_montgomery(y_mont, y_mont, mont, ctx);
+
+    const char *engine_name = "OpenSSL-BN-MONT";
+    double prove_muls_per_sec = 1.0;
+
+#if defined(__x86_64__)
+    const sqr_candidate_t *sqr_best = NULL;
     if (use_ifma) {
         BN_set_bit(bnR52, 2080);
         BN_mod_inverse(bnR52inv, bnR52, N, ctx);
         BN_mod_mul(bnX52, x_start, bnR52, N, ctx);
+        BN_nnmod(bnOne, bnR52, N, ctx);
         bn_to_r52(N52, N);
         bn_to_r52(X52, bnX52);
+        {
+            uint64_t one52_pad[48] __attribute__((aligned(64))) = {0};
+            bn_to_r52(one52_pad, bnOne);
+            memcpy(one52, one52_pad, sizeof(one52));
+        }
         inv52 = mont_inv64(N52[0]) & MASK52;
-    }
-#endif
 
+        /* Calibrate multi-core IFMA prover throughput (~0.2s) */
+        cal_ifma_t cal = { .N52 = N52, .seed52 = X52, .inv52 = inv52, .stop_sec = now_sec() + 0.20 };
+        atomic_init(&cal.ops, 0);
+        pthread_t *tids = malloc(sizeof(pthread_t) * (size_t)ncpus);
+        for (int t = 1; t < ncpus; t++) pthread_create(&tids[t], NULL, cal_ifma_worker, &cal);
+        cal_ifma_worker(&cal);
+        for (int t = 1; t < ncpus; t++) pthread_join(tids[t], NULL);
+        free(tids);
+        prove_muls_per_sec = (double)atomic_load(&cal.ops) / 0.20;
+
+        /* Pin to Core 0 before auto-selecting fastest IFMA squaring kernel */
+        sched_setaffinity(0, sizeof(set0), &set0);
+        sqr_best = select_best_ifma_kernel(req_kernel, N, x_start, N52, inv52, ctx, NULL, 0);
+        engine_name = sqr_best->name;
+    } else
+#endif
+    {
+        (void)req_kernel;
+        cal_bn_t cal = { .mont = mont, .seed_m = y_mont, .stop_sec = now_sec() + 0.20 };
+        atomic_init(&cal.ops, 0);
+        pthread_t *tids = malloc(sizeof(pthread_t) * (size_t)ncpus);
+        for (int t = 1; t < ncpus; t++) pthread_create(&tids[t], NULL, cal_bn_worker, &cal);
+        cal_bn_worker(&cal);
+        for (int t = 1; t < ncpus; t++) pthread_join(tids[t], NULL);
+        free(tids);
+        prove_muls_per_sec = (double)atomic_load(&cal.ops) / 0.20;
+        sched_setaffinity(0, sizeof(set0), &set0);
+    }
+
+    uint64_t T_prev = strtoull(sT, NULL, 10);
+    size_t cap = 65536;
+    uint64_t (*C52)[40] = NULL;
+    BIGNUM **C_bn = NULL;
+    if (use_ifma) {
+        size_t csz = (sizeof(uint64_t[40]) * cap + 4095) & ~4095ULL;
+        C52 = xalloc_aligned(4096, csz);
+        madvise(C52, csz, MADV_HUGEPAGE);
+    } else {
+        C_bn = malloc(sizeof(BIGNUM *) * cap);
+    }
+
+    uint64_t M = 0;
+    BIGNUM *y_std = BN_new();
     double sqr_t0 = now_sec();
+
     while (1) {
         if (M == cap) {
-            cap *= 2;
-            C = realloc(C, sizeof(BIGNUM *) * cap);
+            size_t new_cap = cap * 2;
+            if (use_ifma) {
+                size_t new_sz = (sizeof(uint64_t[40]) * new_cap + 4095) & ~4095ULL;
+                uint64_t (*nc)[40] = xalloc_aligned(4096, new_sz);
+                madvise(nc, new_sz, MADV_HUGEPAGE);
+                memcpy(nc, C52, sizeof(uint64_t[40]) * cap);
+                free(C52);
+                C52 = nc;
+            } else {
+                C_bn = realloc(C_bn, sizeof(BIGNUM *) * new_cap);
+            }
+            cap = new_cap;
         }
-        C[M++] = BN_dup(y_mont);
 
-#if defined(__x86_64__)
         if (use_ifma) {
-            ifma_sqr_steps(X52, N52, inv52, BLOCK_SIZE);
-            r52_to_bn(y_std, X52);
-            BN_mod_mul(y_std, y_std, bnR52inv, N, ctx);
-            BN_to_montgomery(y_mont, y_std, mont, ctx);
-        } else
+            memcpy(C52[M++], X52, 40 * sizeof(uint64_t));
+#if defined(__x86_64__)
+            sqr_best->fn(X52, N52, inv52, BLOCK_SIZE);
 #endif
-        {
+        } else {
+            C_bn[M++] = BN_dup(y_mont);
             for (uint64_t i = 0; i < BLOCK_SIZE; i++) {
                 BN_mod_mul_montgomery(y_mont, y_mont, y_mont, mont, ctx);
             }
@@ -617,8 +1256,8 @@ static void cmd_step(double budget_seconds) {
         double total_elapsed = now_sec() - job_t0;
         uint32_t w_est = choose_pip_w(M);
         uint32_t d_est = (uint32_t)((BLOCK_SIZE + w_est - 1) / w_est);
-        double est_proof_muls = (double)d_est * ((double)M + 2.0 * (double)(1U << w_est));
-        double est_proof_sec = (est_proof_muls / prove_muls_per_sec) * 1.5 + 10.0;
+        double est_proof_muls = (double)d_est * ((double)M + 1.5 * (double)(1U << w_est));
+        double est_proof_sec = (est_proof_muls / prove_muls_per_sec) * 1.20 + 15.0;
         if (total_elapsed + est_proof_sec >= budget_seconds) break;
     }
     double sqr_dt = now_sec() - sqr_t0;
@@ -630,18 +1269,34 @@ static void cmd_step(double budget_seconds) {
     uint64_t T_window = M * BLOCK_SIZE;
     uint64_t T_total = T_prev + T_window;
 
-    BN_from_montgomery(y_std, y_mont, mont, ctx);
+#if defined(__x86_64__)
+    if (use_ifma) {
+        r52_to_bn(y_std, X52);
+        BN_mod_mul(y_std, y_std, bnR52inv, N, ctx);
+    } else
+#endif
+    {
+        BN_from_montgomery(y_std, y_mont, mont, ctx);
+    }
+
     char sy_new[MOD_HEX + 1], spi[MOD_HEX + 1];
     bn_to_hex512(sy_new, y_std);
 
     double pr_t0 = now_sec();
-    generate_proof_pippenger(pi, N, mont, sN, sx_prev, sy_new, C, M, ctx);
+    generate_proof_pippenger(pi, N, mont, sN, sx_prev, sy_new, use_ifma, C52, N52,
+                             inv52, one52, bnR52inv, C_bn, M, ncpus, ctx);
     double pr_dt = now_sec() - pr_t0;
     bn_to_hex512(spi, pi);
 
-    printf("Engine: %s | Threads: %d | Steps: %llu (%.2f M/s) | Sqr: %.1fs | Proof: %.2fs\n",
-           use_ifma ? "AVX512-IFMA-ZMM" : "OpenSSL-BN-MONT",
-           threads, (unsigned long long)T_window, (T_window / sqr_dt) / 1e6, sqr_dt, pr_dt);
+    /* Harden against transient hardware faults before modifying state files */
+    if (!verify_proof_internal(N, x_start, y_std, pi, sN, sx_prev, sy_new, T_window, ctx)) {
+        fprintf(stderr, "ERROR: Internal proof verification failed (transient fault); aborting state write.\n");
+        exit(2);
+    }
+
+    printf("Engine: %s | Threads: %d | Steps: %llu (%.2f M/s) | Sqr: %.1fs | Proof: %.2fs (w=%u)\n",
+           engine_name, ncpus, (unsigned long long)T_window,
+           (T_window / sqr_dt) / 1e6, sqr_dt, pr_dt, choose_pip_w(M));
 
     FILE *fs = fopen("state.json", "w");
     if (!fs) { perror("fopen state.json"); exit(1); }
@@ -659,18 +1314,15 @@ static void cmd_step(double budget_seconds) {
     fwrite(pi_bin, 1, MOD_BYTES, fe);
     fclose(fe);
 
-    for (uint64_t k = 0; k < M; k++) BN_free(C[k]);
-    free(C);
-#if defined(__x86_64__)
-    BN_free(bnX52); BN_free(bnR52inv); BN_free(bnR52);
-#endif
-    BN_free(y_std);
-    BN_free(y_mont);
-    BN_free(pi);
-    BN_free(x_start);
-    BN_free(N);
-    BN_MONT_CTX_free(mont);
-    BN_CTX_free(ctx);
+    if (use_ifma) {
+        free(C52);
+    } else {
+        for (uint64_t k = 0; k < M; k++) BN_free(C_bn[k]);
+        free(C_bn);
+    }
+    BN_free(bnOne); BN_free(bnX52); BN_free(bnR52inv); BN_free(bnR52);
+    BN_free(y_std); BN_free(y_mont); BN_free(pi); BN_free(x_start); BN_free(N);
+    BN_MONT_CTX_free(mont); BN_CTX_free(ctx);
 }
 
 static int cmd_verify(void) {
@@ -686,30 +1338,15 @@ static int cmd_verify(void) {
 
     BN_CTX *ctx = BN_CTX_new();
     BIGNUM *N = NULL, *x = NULL, *y = NULL, *pi = NULL;
-    BIGNUM *l = BN_new(), *r = BN_new(), *two = BN_new(), *exp = BN_new();
-    BIGNUM *lhs = BN_new(), *rhs = BN_new();
-
     BN_hex2bn(&N, sN);
     BN_hex2bn(&x, sx);
     BN_hex2bn(&y, sy);
     BN_hex2bn(&pi, spi);
 
-    derive_challenge_prime(l, sN, sx, sy, T, ctx);
-    BN_set_word(two, 2);
-    BN_set_word(exp, T);
-    BN_mod_exp(r, two, exp, l, ctx);
-
-    BN_mod_exp(lhs, pi, l, N, ctx);
-    BN_mod_exp(rhs, x, r, N, ctx);
-    BN_mod_mul(lhs, lhs, rhs, N, ctx);
-
-    int ok = (BN_cmp(lhs, y) == 0);
+    int ok = verify_proof_internal(N, x, y, pi, sN, sx, sy, T, ctx);
     printf(ok ? "VALID\n" : "INVALID\n");
 
-    BN_free(N); BN_free(x); BN_free(y); BN_free(pi);
-    BN_free(l); BN_free(r); BN_free(two); BN_free(exp);
-    BN_free(lhs); BN_free(rhs);
-    BN_CTX_free(ctx);
+    BN_free(N); BN_free(x); BN_free(y); BN_free(pi); BN_CTX_free(ctx);
     return ok ? 0 : 1;
 }
 
@@ -718,8 +1355,12 @@ int main(int argc, char **argv) {
         cmd_init(argc >= 3 ? argv[2] : "github-vdf-v1");
         return 0;
     }
+    if (argc >= 2 && strcmp(argv[1], "bench") == 0) {
+        cmd_bench();
+        return 0;
+    }
     if (argc >= 3 && strcmp(argv[1], "step") == 0) {
-        cmd_step(atof(argv[2]));
+        cmd_step(atof(argv[2]), argc >= 4 ? argv[3] : "auto");
         return 0;
     }
     if (argc >= 2 && strcmp(argv[1], "verify") == 0) {

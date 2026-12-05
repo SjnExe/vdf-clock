@@ -419,6 +419,53 @@ static inline uint32_t next_bucket_w(uint64_t r[4], const uint64_t l[4], uint32_
 }
 
 #if defined(__x86_64__)
+static inline uint32_t next_bucket_w_fast(uint64_t r[4], const uint64_t l[4], uint32_t wbits) {
+    uint64_t s0 = r[0] << wbits;
+    uint64_t s1 = (r[1] << wbits) | (r[0] >> (64 - wbits));
+    uint64_t s2 = (r[2] << wbits) | (r[1] >> (64 - wbits));
+    uint64_t s3 = (r[3] << wbits) | (r[2] >> (64 - wbits));
+    uint64_t s4 = r[3] >> (64 - wbits);
+
+    uint64_t lo = s3, hi = s4, rem_ignore;
+    __asm__("divq %[d]" : "+a"(lo), "=d"(rem_ignore) : "d"(hi), [d]"r"(l[3]) : "cc");
+    uint64_t q = lo;
+
+    /* Subtract q * l[0..3] from s0..s4 */
+    __uint128_t p0 = (__uint128_t)q * l[0];
+    __uint128_t d0 = (__uint128_t)s0 - (uint64_t)p0;
+    uint64_t bw = ((d0 >> 127) & 1) + (uint64_t)(p0 >> 64);
+    r[0] = (uint64_t)d0;
+
+    __uint128_t p1 = (__uint128_t)q * l[1] + bw;
+    __uint128_t d1 = (__uint128_t)s1 - (uint64_t)p1;
+    bw = ((d1 >> 127) & 1) + (uint64_t)(p1 >> 64);
+    r[1] = (uint64_t)d1;
+
+    __uint128_t p2 = (__uint128_t)q * l[2] + bw;
+    __uint128_t d2 = (__uint128_t)s2 - (uint64_t)p2;
+    bw = ((d2 >> 127) & 1) + (uint64_t)(p2 >> 64);
+    r[2] = (uint64_t)d2;
+
+    __uint128_t p3 = (__uint128_t)q * l[3] + bw;
+    __uint128_t d3 = (__uint128_t)s3 - (uint64_t)p3;
+    bw = ((d3 >> 127) & 1) + (uint64_t)(p3 >> 64);
+    r[3] = (uint64_t)d3;
+
+    int64_t s4_rem = (int64_t)s4 - (int64_t)bw;
+    if (s4_rem < 0) {
+        q--;
+        uint64_t cy = 0;
+        for (int i = 0; i < 4; i++) {
+            __uint128_t sm = (__uint128_t)r[i] + l[i] + cy;
+            r[i] = (uint64_t)sm;
+            cy = (uint64_t)(sm >> 64);
+        }
+    }
+    return (uint32_t)q;
+}
+#endif
+
+#if defined(__x86_64__)
 static void prove_e2e_ifma(BIGNUM *pi_out, const BIGNUM *N, const char *sN, const char *sx,
                            const char *sy, uint64_t (*C52)[40], uint64_t M,
                            const uint64_t N52[48], uint64_t inv52, const uint64_t one52[40],
@@ -465,28 +512,47 @@ static void prove_e2e_ifma(BIGNUM *pi_out, const BIGNUM *N, const char *sN, cons
         size_t bsize = sizeof(uint64_t[40]) * (size_t)num_buckets;
         bsize = (bsize + 4095) & ~4095ULL;
         uint64_t (*buckets)[40] = xalloc_aligned(4096, bsize);
+        uint8_t *used = calloc(num_buckets, 1);
         if (use_hugepages) madvise(buckets, bsize, MADV_HUGEPAGE);
 
         #pragma omp for schedule(dynamic, 1)
         for (uint32_t d = 0; d < D; d++) {
-            for (uint32_t v = 1; v < num_buckets; v++) memcpy(buckets[v], one52, 40 * sizeof(uint64_t));
+            memset(used, 0, num_buckets);
             uint32_t win_bits = (d == 0) ? w0 : w;
             for (uint64_t k = 0; k < M; k++) {
                 uint64_t r_u64[4];
                 mont_mul256(r_u64, rem_base[k], pow2_mont[d], l_u64, l_inv);
-                uint32_t u = next_bucket_w(r_u64, l_u64, win_bits);
-                if (u > 0) ifma_mul_evex(buckets[u], buckets[u], C52[k], N52, inv52);
+                uint32_t u = next_bucket_w_fast(r_u64, l_u64, win_bits);
+                if (u > 0) {
+                    if (!used[u]) {
+                        memcpy(buckets[u], C52[k], 40 * sizeof(uint64_t));
+                        used[u] = 1;
+                    } else {
+                        ifma_mul_evex(buckets[u], buckets[u], C52[k], N52, inv52);
+                    }
+                }
             }
             uint64_t running[40] __attribute__((aligned(64)));
             uint64_t dsum[40] __attribute__((aligned(64)));
             memcpy(running, one52, 40 * sizeof(uint64_t));
             memcpy(dsum, one52, 40 * sizeof(uint64_t));
+            int has_run = 0;
             for (int32_t v = (int32_t)num_buckets - 1; v >= 1; v--) {
-                ifma_mul_evex(running, running, buckets[v], N52, inv52);
-                ifma_mul_evex(dsum, dsum, running, N52, inv52);
+                if (used[v]) {
+                    if (!has_run) {
+                        memcpy(running, buckets[v], 40 * sizeof(uint64_t));
+                        has_run = 1;
+                    } else {
+                        ifma_mul_evex(running, running, buckets[v], N52, inv52);
+                    }
+                }
+                if (has_run) {
+                    ifma_mul_evex(dsum, dsum, running, N52, inv52);
+                }
             }
             memcpy(D_acc[d], dsum, 40 * sizeof(uint64_t));
         }
+        free(used);
         free(buckets);
     }
 
@@ -606,8 +672,8 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(mode, "prover") == 0 || strcmp(mode, "all") == 0) {
-        /* E2E Pippenger prover benchmark: M = 16384 blocks (536M steps equiv ~180s) */
-        uint64_t M = 16384;
+        /* E2E Pippenger prover benchmark: M = 8192 blocks (~268M steps) */
+        uint64_t M = 8192;
         size_t csz = (sizeof(uint64_t[40]) * (size_t)M + 4095) & ~4095ULL;
         uint64_t (*C52)[40] = xalloc_aligned(4096, csz);
         madvise(C52, csz, MADV_HUGEPAGE);
@@ -628,16 +694,110 @@ int main(int argc, char **argv) {
                (unsigned long long)M, (unsigned long long)(M * BLOCK_SIZE), sqr_dt,
                (M * BLOCK_SIZE / sqr_dt) / 1e6);
 
-        uint32_t ws[] = {13, 14, 15, 16};
+        uint32_t ws[] = {11, 12, 13, 14};
         for (int idx = 0; idx < 4; idx++) {
-            for (int thp = 0; thp <= 1; thp++) {
-                double tp0 = now_sec();
-                prove_e2e_ifma(pi, N, sN, sx0, sy, C52, M, N52, inv52, one52, bnR52inv, ws[idx], thp, ctx);
-                double pr_dt = now_sec() - tp0;
-                int ok = verify_proof(N, x0, y_std, pi, sN, sx0, sy, M * BLOCK_SIZE, ctx);
-                printf("  IFMA Prover w=%u thp=%d | Proof: %.2fs | Verify: %s\n",
-                       ws[idx], thp, pr_dt, ok ? "VALID" : "INVALID");
+            double tp0 = now_sec();
+            prove_e2e_ifma(pi, N, sN, sx0, sy, C52, M, N52, inv52, one52, bnR52inv, ws[idx], 1, ctx);
+            double pr_dt = now_sec() - tp0;
+            int ok = verify_proof(N, x0, y_std, pi, sN, sx0, sy, M * BLOCK_SIZE, ctx);
+            printf("  IFMA Lazy+Divq Prover w=%u | Proof: %.2fs | Verify: %s\n",
+                   ws[idx], pr_dt, ok ? "VALID" : "INVALID");
+        }
+
+        /* Compare directly against baseline OpenSSL BN_MONT prover (w=13) */
+        {
+            BN_MONT_CTX *mont = BN_MONT_CTX_new();
+            BN_MONT_CTX_set(mont, N, ctx);
+            BIGNUM **C_bn = malloc(sizeof(BIGNUM *) * (size_t)M);
+            BIGNUM *tmp = BN_new();
+            for (uint64_t k = 0; k < M; k++) {
+                uint64_t tmp52[48] = {0};
+                memcpy(tmp52, C52[k], 40 * sizeof(uint64_t));
+                r52_to_bn(tmp, tmp52);
+                BN_mod_mul(tmp, tmp, bnR52inv, N, ctx);
+                C_bn[k] = BN_new();
+                BN_to_montgomery(C_bn[k], tmp, mont, ctx);
             }
+            BN_free(tmp);
+
+            double tp0 = now_sec();
+            uint32_t w = 13, num_buckets = 1U << w;
+            uint32_t D = (uint32_t)((BLOCK_SIZE + w - 1) / w);
+            uint32_t w0 = (uint32_t)(BLOCK_SIZE - (uint64_t)(D - 1) * w);
+            BIGNUM *l_bn = BN_new(), *two = BN_new(), *exp_b = BN_new(), *step_b = BN_new(), *R256 = BN_new();
+            derive_challenge_prime(l_bn, sN, sx0, sy, M * BLOCK_SIZE, ctx);
+            uint64_t l_u64[4] = {0};
+            BN_bn2lebinpad(l_bn, (unsigned char *)l_u64, 32);
+            uint64_t l_inv = mont_inv64(l_u64[0]);
+            BN_set_word(two, 2);
+            BN_set_word(exp_b, BLOCK_SIZE);
+            BN_mod_exp(step_b, two, exp_b, l_bn, ctx);
+            uint64_t (*rem_base)[4] = xalloc_aligned(64, sizeof(uint64_t[4]) * (size_t)M);
+            BIGNUM *cur_r = BN_new();
+            BN_one(cur_r);
+            for (int64_t k = (int64_t)M - 1; k >= 0; k--) {
+                BN_bn2lebinpad(cur_r, (unsigned char *)rem_base[k], 32);
+                if (k > 0) BN_mod_mul(cur_r, cur_r, step_b, l_bn, ctx);
+            }
+            BN_set_bit(R256, 256);
+            BN_nnmod(R256, R256, l_bn, ctx);
+            uint64_t (*pow2_mont)[4] = xalloc_aligned(64, sizeof(uint64_t[4]) * (size_t)D);
+            BIGNUM *p2 = BN_new();
+            for (uint32_t d = 0; d < D; d++) {
+                uint32_t bit_offset = (d == 0) ? 0 : (w0 + (d - 1) * w);
+                BN_set_word(exp_b, bit_offset);
+                BN_mod_exp(p2, two, exp_b, l_bn, ctx);
+                BN_mod_mul(p2, p2, R256, l_bn, ctx);
+                BN_bn2lebinpad(p2, (unsigned char *)pow2_mont[d], 32);
+            }
+            BIGNUM *one_m = BN_new();
+            BN_one(one_m);
+            BN_to_montgomery(one_m, one_m, mont, ctx);
+            BIGNUM **D_acc = malloc(sizeof(BIGNUM *) * (size_t)D);
+            #pragma omp parallel
+            {
+                BN_CTX *pctx = BN_CTX_new();
+                BIGNUM **buckets = malloc(sizeof(BIGNUM *) * num_buckets);
+                for (uint32_t v = 1; v < num_buckets; v++) buckets[v] = BN_new();
+                #pragma omp for schedule(dynamic, 1)
+                for (uint32_t d = 0; d < D; d++) {
+                    for (uint32_t v = 1; v < num_buckets; v++) BN_copy(buckets[v], one_m);
+                    uint32_t win_bits = (d == 0) ? w0 : w;
+                    for (uint64_t k = 0; k < M; k++) {
+                        uint64_t r_u64[4];
+                        mont_mul256(r_u64, rem_base[k], pow2_mont[d], l_u64, l_inv);
+                        uint32_t u = next_bucket_w(r_u64, l_u64, win_bits);
+                        if (u > 0) BN_mod_mul_montgomery(buckets[u], buckets[u], C_bn[k], mont, pctx);
+                    }
+                    BIGNUM *running = BN_dup(one_m), *dsum = BN_dup(one_m);
+                    for (int32_t v = (int32_t)num_buckets - 1; v >= 1; v--) {
+                        BN_mod_mul_montgomery(running, running, buckets[v], mont, pctx);
+                        BN_mod_mul_montgomery(dsum, dsum, running, mont, pctx);
+                    }
+                    D_acc[d] = dsum;
+                    BN_free(running);
+                }
+                for (uint32_t v = 1; v < num_buckets; v++) BN_free(buckets[v]);
+                free(buckets);
+                BN_CTX_free(pctx);
+            }
+            BIGNUM *pi_m = BN_dup(D_acc[0]);
+            BN_free(D_acc[0]);
+            for (uint32_t d = 1; d < D; d++) {
+                for (uint32_t s = 0; s < w; s++) BN_mod_mul_montgomery(pi_m, pi_m, pi_m, mont, ctx);
+                BN_mod_mul_montgomery(pi_m, pi_m, D_acc[d], mont, ctx);
+                BN_free(D_acc[d]);
+            }
+            BN_from_montgomery(pi, pi_m, mont, ctx);
+            double bn_dt = now_sec() - tp0;
+            int ok = verify_proof(N, x0, y_std, pi, sN, sx0, sy, M * BLOCK_SIZE, ctx);
+            printf("  OpenSSL BN Prover    w=%u | Proof: %.2fs | Verify: %s\n",
+                   w, bn_dt, ok ? "VALID" : "INVALID");
+            free(D_acc); free(pow2_mont); free(rem_base);
+            BN_free(pi_m); BN_free(one_m); BN_free(p2); BN_free(cur_r); BN_free(R256);
+            BN_free(step_b); BN_free(exp_b); BN_free(two); BN_free(l_bn);
+            for (uint64_t k = 0; k < M; k++) BN_free(C_bn[k]);
+            free(C_bn); BN_MONT_CTX_free(mont);
         }
         BN_free(y_std); BN_free(pi); free(C52);
     }

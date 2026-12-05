@@ -13,6 +13,8 @@
 
 #ifdef USE_GMP
 #include <gmp.h>
+extern mp_limb_t __gmpn_redc_1(mp_ptr, mp_ptr, mp_srcptr, mp_size_t, mp_limb_t);
+extern mp_limb_t __gmpn_redc_2(mp_ptr, mp_ptr, mp_srcptr, mp_size_t, mp_srcptr);
 #endif
 
 #if defined(__x86_64__)
@@ -99,7 +101,7 @@ static void run_gmp_sqr_redc2(mp_limb_t *a, const mp_limb_t *np, const mp_limb_t
     mp_limb_t tp[64];
     for (uint64_t i = 0; i < steps; i++) {
         mpn_sqr(tp, a, n);
-        mp_limb_t cy = mpn_redc_2(a, tp, np, n, invm);
+        mp_limb_t cy = __gmpn_redc_2(a, tp, np, n, invm);
         if (cy) mpn_sub_n(a, a, np, n);
     }
 }
@@ -109,7 +111,7 @@ static void run_gmp_sqr_redc1(mp_limb_t *a, const mp_limb_t *np, mp_limb_t inv1,
     mp_limb_t tp[64];
     for (uint64_t i = 0; i < steps; i++) {
         mpn_sqr(tp, a, n);
-        mp_limb_t cy = mpn_redc_1(a, tp, np, n, inv1);
+        mp_limb_t cy = __gmpn_redc_1(a, tp, np, n, inv1);
         if (cy) mpn_sub_n(a, a, np, n);
     }
 }

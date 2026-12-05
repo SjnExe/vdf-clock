@@ -353,44 +353,10 @@ static void ifma_cios_mem_bcast(uint64_t a[48], const uint64_t N[48], uint64_t i
 }
 
 /* =========================================================================
- * Kernel 4: EVEX Memory Broadcast + Zero-Spill Parallel s0 Scheduling
- * Removes 8 cycles/limb from t0 critical path AND avoids ZMM spills!
+ * Kernel 4: ifma_cios_mem_pair — 2x unrolled EVEX Memory Broadcast + or_norm
  * ========================================================================= */
-#define CIOS_MEM_FAST_STEP(i) do { \
-    __m512i vai = _mm512_set1_epi64((long long)amem[i]); \
-    __m512i t0_a = _mm512_madd52lo_epu64(t0, vai, a0); \
-    __m512i vm = _mm512_madd52lo_epu64(zero, t0_a, vinv); \
-    t1 = _mm512_madd52lo_epu64(t1, vai, a1); \
-    t2 = _mm512_madd52lo_epu64(t2, vai, a2); \
-    t3 = _mm512_madd52lo_epu64(t3, vai, a3); \
-    t4 = _mm512_madd52lo_epu64(t4, vai, a4); \
-    vm = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vm)); \
-    __m512i t0_n = _mm512_madd52lo_epu64(t0_a, vm, n0); \
-    __m512i vc = _mm512_maskz_srli_epi64(0x01, t0_n, 52); \
-    t1 = _mm512_madd52lo_epu64(t1, vm, n1); \
-    t2 = _mm512_madd52lo_epu64(t2, vm, n2); \
-    t3 = _mm512_madd52lo_epu64(t3, vm, n3); \
-    t4 = _mm512_madd52lo_epu64(t4, vm, n4); \
-    __m512i s0 = _mm512_alignr_epi64(t1, t0_n, 1); \
-    t1 = _mm512_alignr_epi64(t2, t1, 1); \
-    t2 = _mm512_alignr_epi64(t3, t2, 1); \
-    t3 = _mm512_alignr_epi64(t4, t3, 1); \
-    t4 = _mm512_alignr_epi64(zero, t4, 1); \
-    s0 = _mm512_madd52hi_epu64(s0, vai, a0); \
-    s0 = _mm512_madd52hi_epu64(s0, vm, n0); \
-    t1 = _mm512_madd52hi_epu64(t1, vai, a1); \
-    t2 = _mm512_madd52hi_epu64(t2, vai, a2); \
-    t3 = _mm512_madd52hi_epu64(t3, vai, a3); \
-    t4 = _mm512_madd52hi_epu64(t4, vai, a4); \
-    t1 = _mm512_madd52hi_epu64(t1, vm, n1); \
-    t2 = _mm512_madd52hi_epu64(t2, vm, n2); \
-    t3 = _mm512_madd52hi_epu64(t3, vm, n3); \
-    t4 = _mm512_madd52hi_epu64(t4, vm, n4); \
-    t0 = _mm512_add_epi64(s0, vc); \
-} while (0)
-
 __attribute__((target("avx512f,avx512ifma,avx512vl")))
-static void ifma_cios_mem_fast(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
+static void ifma_cios_mem_pair(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
     __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
     __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
     __m512i n4 = _mm512_load_si512(N + 32);
@@ -408,7 +374,10 @@ static void ifma_cios_mem_fast(uint64_t a[48], const uint64_t N[48], uint64_t in
 
     for (uint64_t s = 0; s < steps; s++) {
         __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
-        for (int i = 0; i < 40; i++) CIOS_MEM_FAST_STEP(i);
+        for (int i = 0; i < 40; i += 2) {
+            CIOS_MEM_STEP(i);
+            CIOS_MEM_STEP(i + 1);
+        }
         CARRY_NORM_FAST();
         a0 = t0; a1 = t1; a2 = t2; a3 = t3; a4 = t4;
         _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
@@ -421,7 +390,7 @@ static void ifma_cios_mem_fast(uint64_t a[48], const uint64_t N[48], uint64_t in
 }
 
 /* =========================================================================
- * Kernel 5: Explicit EVEX {1to8} Inline Assembly CIOS
+ * Kernel 5: Explicit EVEX {1to8} Inline Assembly CIOS (portable GCC/Clang)
  * Forces hardware {1to8} broadcast directly inside vpmadd52 instructions!
  * ========================================================================= */
 __attribute__((target("avx512f,avx512ifma,avx512vl")))
@@ -436,7 +405,6 @@ static void ifma_cios_evex_1to8(uint64_t a[48], const uint64_t N[48], uint64_t i
     __m512i vmask52 = _mm512_set1_epi64((long long)MASK52);
     __m512i vnot52 = _mm512_set1_epi64((long long)~MASK52);
     __m512i zero = _mm512_setzero_si512();
-    __mmask8 k1 = 1;
     uint64_t amem[40] __attribute__((aligned(64)));
     _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
     _mm512_store_si512(amem + 16, a2); _mm512_store_si512(amem + 24, a3);
@@ -446,45 +414,43 @@ static void ifma_cios_evex_1to8(uint64_t a[48], const uint64_t N[48], uint64_t i
         __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
         for (int i = 0; i < 40; i++) {
             const uint64_t *ap = &amem[i];
-            __m512i vm, vc, s0;
             __asm__ (
                 "vpmadd52luq (%[ap])%{1to8%}, %[a0], %[t0]\n\t"
-                "vpxord %[vm], %[vm], %[vm]\n\t"
-                "vpmadd52luq %[vinv], %[t0], %[vm]\n\t"
                 "vpmadd52luq (%[ap])%{1to8%}, %[a1], %[t1]\n\t"
                 "vpmadd52luq (%[ap])%{1to8%}, %[a2], %[t2]\n\t"
                 "vpmadd52luq (%[ap])%{1to8%}, %[a3], %[t3]\n\t"
                 "vpmadd52luq (%[ap])%{1to8%}, %[a4], %[t4]\n\t"
-                "vpbroadcastq %x[vm], %[vm]\n\t"
-                "vpmadd52luq %[n0], %[vm], %[t0]\n\t"
-                "vpsrlq $52, %[t0], %[vc] %{%[k1]%}%{z%}\n\t"
-                "vpmadd52luq %[n1], %[vm], %[t1]\n\t"
-                "vpmadd52luq %[n2], %[vm], %[t2]\n\t"
-                "vpmadd52luq %[n3], %[vm], %[t3]\n\t"
-                "vpmadd52luq %[n4], %[vm], %[t4]\n\t"
-                "valignq $1, %[t0], %[t1], %[s0]\n\t"
-                "valignq $1, %[t1], %[t2], %[t1]\n\t"
-                "valignq $1, %[t2], %[t3], %[t2]\n\t"
-                "valignq $1, %[t3], %[t4], %[t3]\n\t"
-                "valignq $1, %[t4], %[zero], %[t4]\n\t"
-                "vpmadd52huq (%[ap])%{1to8%}, %[a0], %[s0]\n\t"
-                "vpmadd52huq %[n0], %[vm], %[s0]\n\t"
+                : [t0] "+v"(t0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4)
+                : [ap] "r"(ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4)
+            );
+            __m512i vm = _mm512_madd52lo_epu64(zero, t0, vinv);
+            vm = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vm));
+            t0 = _mm512_madd52lo_epu64(t0, vm, n0);
+            __m512i vc = _mm512_maskz_srli_epi64(0x01, t0, 52);
+            t1 = _mm512_madd52lo_epu64(t1, vm, n1);
+            t2 = _mm512_madd52lo_epu64(t2, vm, n2);
+            t3 = _mm512_madd52lo_epu64(t3, vm, n3);
+            t4 = _mm512_madd52lo_epu64(t4, vm, n4);
+            t0 = _mm512_alignr_epi64(t1, t0, 1);
+            t0 = _mm512_add_epi64(t0, vc);
+            t1 = _mm512_alignr_epi64(t2, t1, 1);
+            t2 = _mm512_alignr_epi64(t3, t2, 1);
+            t3 = _mm512_alignr_epi64(t4, t3, 1);
+            t4 = _mm512_alignr_epi64(zero, t4, 1);
+            __asm__ (
+                "vpmadd52huq (%[ap])%{1to8%}, %[a0], %[t0]\n\t"
                 "vpmadd52huq (%[ap])%{1to8%}, %[a1], %[t1]\n\t"
                 "vpmadd52huq (%[ap])%{1to8%}, %[a2], %[t2]\n\t"
                 "vpmadd52huq (%[ap])%{1to8%}, %[a3], %[t3]\n\t"
                 "vpmadd52huq (%[ap])%{1to8%}, %[a4], %[t4]\n\t"
-                "vpmadd52huq %[n1], %[vm], %[t1]\n\t"
-                "vpmadd52huq %[n2], %[vm], %[t2]\n\t"
-                "vpmadd52huq %[n3], %[vm], %[t3]\n\t"
-                "vpmadd52huq %[n4], %[vm], %[t4]\n\t"
-                "vpaddq %[vc], %[s0], %[t0]\n\t"
-                : [t0] "+v"(t0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4),
-                  [vm] "=&v"(vm), [vc] "=&v"(vc), [s0] "=&v"(s0)
-                : [ap] "r"(ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4),
-                  [n0] "v"(n0), [n1] "v"(n1), [n2] "v"(n2), [n3] "v"(n3), [n4] "v"(n4),
-                  [vinv] "v"(vinv), [zero] "v"(zero), [k1] "Yk"(k1)
-                :
+                : [t0] "+v"(t0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4)
+                : [ap] "r"(ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4)
             );
+            t0 = _mm512_madd52hi_epu64(t0, vm, n0);
+            t1 = _mm512_madd52hi_epu64(t1, vm, n1);
+            t2 = _mm512_madd52hi_epu64(t2, vm, n2);
+            t3 = _mm512_madd52hi_epu64(t3, vm, n3);
+            t4 = _mm512_madd52hi_epu64(t4, vm, n4);
         }
         CARRY_NORM_FAST();
         a0 = t0; a1 = t1; a2 = t2; a3 = t3; a4 = t4;
@@ -659,7 +625,7 @@ int main(int argc, char **argv) {
     BENCH_KERNEL("ifma_cios_curr", ifma_cios_curr);
     BENCH_KERNEL("ifma_cios_or_norm", ifma_cios_or_norm);
     BENCH_KERNEL("ifma_cios_mem_bcast", ifma_cios_mem_bcast);
-    BENCH_KERNEL("ifma_cios_mem_fast", ifma_cios_mem_fast);
+    BENCH_KERNEL("ifma_cios_mem_pair", ifma_cios_mem_pair);
     BENCH_KERNEL("ifma_cios_evex_1to8", ifma_cios_evex_1to8);
 
     /* HT-Safe Rolling Concurrent Prover Benchmark */
@@ -676,7 +642,7 @@ int main(int argc, char **argv) {
 
         atomic_int stop_bg = 0;
         atomic_uint_fast64_t bg_muls = 0;
-        double sqr_ms = 0, mul_ms = 0;
+        double sqr_dt = 0.0;
 
         omp_set_num_threads(1 + n_non_sib);
         #pragma omp parallel
@@ -690,13 +656,11 @@ int main(int argc, char **argv) {
             #pragma omp barrier
 
             if (tid == 0) {
-                ifma_cios_curr(X52, N52, inv52, 50000);
+                ifma_cios_mem_bcast(X52, N52, inv52, 50000);
                 double t0 = now_sec();
-                ifma_cios_curr(X52, N52, inv52, BENCH_STEPS);
-                double dt = now_sec() - t0;
+                ifma_cios_mem_bcast(X52, N52, inv52, BENCH_STEPS);
+                sqr_dt = now_sec() - t0;
                 atomic_store(&stop_bg, 1);
-                sqr_ms = (BENCH_STEPS / dt) / 1e6;
-                mul_ms = (atomic_load(&bg_muls) / dt) / 1e6;
             } else {
                 uint64_t ra[40] __attribute__((aligned(64)));
                 uint64_t rb[40] __attribute__((aligned(64)));
@@ -710,6 +674,8 @@ int main(int argc, char **argv) {
                 atomic_fetch_add(&bg_muls, local_ops);
             }
         }
+        double sqr_ms = (BENCH_STEPS / sqr_dt) / 1e6;
+        double mul_ms = (atomic_load(&bg_muls) / sqr_dt) / 1e6;
         printf("  %-22s | Sqr(cpu0): %.3f M/s (%.2f ns) | BG Prover(core1): %.3f M/s\n",
                "ht_safe_concurrent", sqr_ms, 1000.0 / sqr_ms, mul_ms);
     }

@@ -39,6 +39,8 @@ jobs:
           # 1. GCC -O3 -march=native -flto
           gcc -O3 -march=native -flto -fopenmp bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_gcc"
           "$RUNNER_TEMP/bench_gcc" "gcc -O3 -march=native -flto" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "--- GCC ifma_cios_mem_bcast asm sample ---"
+          objdump -d "$RUNNER_TEMP/bench_gcc" | awk '/<ifma_cios_mem_bcast/{f=1} f{print; if(++c>35) exit}' || true
 
           # 2. GCC PGO
           mkdir -p "$RUNNER_TEMP/pgo_gcc"

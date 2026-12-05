@@ -69,13 +69,13 @@ jobs:
           path: |
             ${{ runner.temp }}/vdf_gcc
             ${{ runner.temp }}/vdf_clang
-          key: vdf-bins-${{ runner.os }}-${{ steps.silicon.outputs.tag }}-${{ hashFiles('vdf.c') }}
+          key: vdf-bins-${{ runner.os }}-${{ steps.silicon.outputs.tag }}-${{ hashFiles('vdf.c', 'ifma_asm.S') }}
 
       - name: Clean unused/stale GitHub Actions caches
         if: always() && steps.silicon.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ACTIVE_HASH: ${{ hashFiles('vdf.c') }}
+          ACTIVE_HASH: ${{ hashFiles('vdf.c', 'ifma_asm.S') }}
         run: |
           gh cache list --repo "${{ github.repository }}" --limit 50 --json id,key \
             --jq ".[] | select(.key | contains(\"$ACTIVE_HASH\") | not) | .id" | \
@@ -87,8 +87,8 @@ jobs:
           if [ ! -f /usr/include/openssl/bn.h ]; then
             sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
           fi
-          gcc -O3 -march=native -flto -falign-functions=64 -falign-loops=64 -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
-          clang -O3 -march=native -flto -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_clang"
+          gcc -O3 -march=native -flto -falign-functions=64 -falign-loops=64 -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
+          clang -O3 -march=native -flto -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_clang"
 
       - name: Initialize genesis if missing
         if: steps.silicon.outputs.skip != 'true'

@@ -1,4 +1,4 @@
-// Compile (Clang/GCC): cc -O3 -march=native -flto -pthread vdf.c -lcrypto -o vdf
+// Compile (Clang/GCC): cc -O3 -march=native -flto -pthread vdf.c ifma_asm.S -lcrypto -o vdf
 #define _GNU_SOURCE
 #include <openssl/bn.h>
 #include <openssl/evp.h>
@@ -611,6 +611,11 @@ static void ifma_mul_mem(uint64_t r[40], const uint64_t a[40], const uint64_t b[
 
 typedef void (*ifma_sqr_fn)(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps);
 
+#if defined(__x86_64__)
+extern void ifma_asm_evex_u40(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps);
+extern void ifma_asm_reg_u40(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps);
+#endif
+
 typedef struct {
     const char *name;
     ifma_sqr_fn fn;
@@ -621,6 +626,8 @@ static const sqr_candidate_t IFMA_CANDIDATES[] = {
     {"ifma_mem_pair", ifma_sqr_mem_pair},
     {"ifma_evex_u8_pipe", ifma_sqr_evex_u8_pipe},
     {"ifma_evex_u40_pipe", ifma_sqr_evex_u40_pipe},
+    {"ifma_asm_evex_u40", ifma_asm_evex_u40},
+    {"ifma_asm_reg_u40", ifma_asm_reg_u40},
 };
 #define NUM_IFMA_CANDS ((int)(sizeof(IFMA_CANDIDATES) / sizeof(IFMA_CANDIDATES[0])))
 
@@ -941,12 +948,16 @@ static void generate_proof_pippenger(BIGNUM *pi_out, const BIGNUM *N, BN_MONT_CT
                                      int use_ifma, uint64_t (*C52)[40], const uint64_t N52[48],
                                      uint64_t inv52, const uint64_t one52[40],
                                      const BIGNUM *bnR52inv, BIGNUM **C_bn, uint64_t M,
-                                     int ncpus, BN_CTX *ctx) {
+                                     int ncpus, const cpu_set_t *worker_set, BN_CTX *ctx) {
     (void)N; (void)use_ifma; (void)C52; (void)N52; (void)inv52; (void)one52; (void)bnR52inv;
-    cpu_set_t full_set;
-    CPU_ZERO(&full_set);
-    for (int c = 0; c < ncpus && c < CPU_SETSIZE; c++) CPU_SET(c, &full_set);
-    sched_setaffinity(0, sizeof(full_set), &full_set);
+    if (worker_set) {
+        sched_setaffinity(0, sizeof(*worker_set), worker_set);
+    } else {
+        cpu_set_t full_set;
+        CPU_ZERO(&full_set);
+        for (int c = 0; c < ncpus && c < CPU_SETSIZE; c++) CPU_SET(c, &full_set);
+        sched_setaffinity(0, sizeof(full_set), &full_set);
+    }
 
     uint32_t w = choose_pip_w(M);
     uint32_t num_buckets = 1U << w;
@@ -1133,6 +1144,116 @@ static void cmd_bench(void) {
     BN_free(ym); BN_MONT_CTX_free(mont); BN_free(N); BN_free(x0); BN_CTX_free(ctx);
 }
 
+static int build_bg_prover_set(int ncpus, cpu_set_t *bg_set) {
+    cpu_set_t sib0;
+    CPU_ZERO(&sib0);
+    CPU_SET(0, &sib0);
+    FILE *f = fopen("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", "r");
+    if (f) {
+        char buf[128] = {0};
+        if (fgets(buf, sizeof(buf), f)) {
+            char *p = buf;
+            while (*p) {
+                if (*p >= '0' && *p <= '9') {
+                    int a = (int)strtol(p, &p, 10), b = a;
+                    if (*p == '-') {
+                        p++;
+                        b = (int)strtol(p, &p, 10);
+                    }
+                    for (int c = a; c <= b && c < CPU_SETSIZE; c++) CPU_SET(c, &sib0);
+                } else {
+                    p++;
+                }
+            }
+        }
+        fclose(f);
+    }
+    CPU_ZERO(bg_set);
+    int cnt = 0;
+    for (int c = 0; c < ncpus && c < CPU_SETSIZE; c++) {
+        if (!CPU_ISSET(c, &sib0)) {
+            CPU_SET(c, bg_set);
+            cnt++;
+        }
+    }
+    return cnt;
+}
+
+static int write_verified_epoch(const BIGNUM *N, const BIGNUM *x_start, const BIGNUM *y_std,
+                                const BIGNUM *pi, const char *sN, const char *sx,
+                                const char *sy, uint64_t T_window, uint64_t T_total,
+                                BN_CTX *ctx) {
+    if (!verify_proof_internal(N, x_start, y_std, pi, sN, sx, sy, T_window, ctx)) {
+        fprintf(stderr, "ERROR: Internal proof verification failed (transient fault); aborting state write.\n");
+        return 0;
+    }
+    char spi[MOD_HEX + 1];
+    bn_to_hex512(spi, pi);
+    FILE *fs = fopen("state.json", "w");
+    if (!fs) { perror("fopen state.json"); exit(1); }
+    fprintf(fs, "{\n  \"T_total\": %llu,\n  \"T_window\": %llu,\n  \"x_start\": \"%s\",\n  \"y\": \"%s\",\n  \"pi\": \"%s\"\n}\n",
+            (unsigned long long)T_total, (unsigned long long)T_window, sx, sy, spi);
+    fclose(fs);
+
+    uint8_t y_bin[MOD_BYTES], pi_bin[MOD_BYTES];
+    BN_bn2binpad(y_std, y_bin, MOD_BYTES);
+    BN_bn2binpad(pi, pi_bin, MOD_BYTES);
+    FILE *fe = fopen("epoch.bin", "ab");
+    if (!fe) { perror("fopen epoch.bin"); exit(1); }
+    fwrite(&T_total, sizeof(uint64_t), 1, fe);
+    fwrite(y_bin, 1, MOD_BYTES, fe);
+    fwrite(pi_bin, 1, MOD_BYTES, fe);
+    fclose(fe);
+    return 1;
+}
+
+typedef struct {
+    pthread_t tid;
+    int active;
+    int ok;
+    const BIGNUM *N;
+    BN_MONT_CTX *mont;
+    const char *sN;
+    char sx[MOD_HEX + 1];
+    char sy[MOD_HEX + 1];
+    BIGNUM *x_sub;
+    BIGNUM *y_sub;
+    uint64_t T_window;
+    uint64_t T_total;
+    uint64_t M;
+    int use_ifma;
+    int bg_threads;
+    cpu_set_t bg_set;
+    uint64_t (*C52)[40];
+    const uint64_t *N52;
+    uint64_t inv52;
+    const uint64_t *one52;
+    const BIGNUM *bnR52inv;
+    BIGNUM **C_bn;
+    double prove_dt;
+} bg_prove_job_t;
+
+static void *bg_prove_worker(void *arg) {
+    bg_prove_job_t *J = (bg_prove_job_t *)arg;
+    double t0 = now_sec();
+    BN_CTX *bctx = BN_CTX_new();
+    BIGNUM *pi = BN_new();
+    generate_proof_pippenger(pi, J->N, J->mont, J->sN, J->sx, J->sy,
+                             J->use_ifma, J->C52, J->N52, J->inv52, J->one52,
+                             J->bnR52inv, J->C_bn, J->M, J->bg_threads, &J->bg_set, bctx);
+    J->ok = write_verified_epoch(J->N, J->x_sub, J->y_sub, pi, J->sN, J->sx, J->sy,
+                                 J->T_window, J->T_total, bctx);
+    J->prove_dt = now_sec() - t0;
+    if (!J->use_ifma && J->C_bn) {
+        for (uint64_t k = 0; k < J->M; k++) { BN_free(J->C_bn[k]); J->C_bn[k] = NULL; }
+    }
+    BN_free(pi);
+    BN_free(J->x_sub);
+    BN_free(J->y_sub);
+    BN_CTX_free(bctx);
+    return NULL;
+}
+
 static void cmd_step(double budget_seconds, const char *req_kernel) {
     double job_t0 = now_sec();
 
@@ -1157,11 +1278,12 @@ static void cmd_step(double budget_seconds, const char *req_kernel) {
     int ncpus = (int)sysconf(_SC_NPROCESSORS_ONLN);
     if (ncpus < 1) ncpus = 1;
 
-    cpu_set_t orig_set, set0;
+    cpu_set_t orig_set, set0, bg_set;
     CPU_ZERO(&orig_set);
     int has_orig_affinity = (sched_getaffinity(0, sizeof(orig_set), &orig_set) == 0);
     CPU_ZERO(&set0);
     CPU_SET(0, &set0);
+    int bg_threads = build_bg_prover_set(ncpus, &bg_set);
 
     uint64_t N52[48] __attribute__((aligned(64))) = {0};
     uint64_t X52[48] __attribute__((aligned(64))) = {0};
@@ -1221,65 +1343,144 @@ static void cmd_step(double budget_seconds, const char *req_kernel) {
         sched_setaffinity(0, sizeof(set0), &set0);
     }
 
-    uint64_t T_prev = strtoull(sT, NULL, 10);
-    size_t cap = 65536;
-    uint64_t (*C52)[40] = NULL;
-    BIGNUM **C_bn = NULL;
-    if (use_ifma) {
-        size_t csz = (sizeof(uint64_t[40]) * cap + 4095) & ~4095ULL;
-        C52 = xalloc_aligned(4096, csz);
-        madvise(C52, csz, MADV_HUGEPAGE);
-    } else {
-        C_bn = malloc(sizeof(BIGNUM *) * cap);
+    const char *sub_env = getenv("VDF_SUB_EPOCH_SEC");
+    const double sub_epoch_sec = (sub_env && atof(sub_env) > 0.0) ? atof(sub_env) : 600.0;
+    int use_concurrent = ((budget_seconds >= 1200.0 || (sub_env && atof(sub_env) > 0.0)) && bg_threads > 0);
+    size_t cap[2] = {65536, 65536};
+    uint64_t (*C52_buf[2])[40] = {NULL, NULL};
+    BIGNUM **C_bn_buf[2] = {NULL, NULL};
+    int num_bufs = use_concurrent ? 2 : 1;
+    for (int b = 0; b < num_bufs; b++) {
+        if (use_ifma) {
+            size_t csz = (sizeof(uint64_t[40]) * cap[b] + 4095) & ~4095ULL;
+            C52_buf[b] = xalloc_aligned(4096, csz);
+            madvise(C52_buf[b], csz, MADV_HUGEPAGE);
+        } else {
+            C_bn_buf[b] = calloc(cap[b], sizeof(BIGNUM *));
+        }
     }
 
-    uint64_t M = 0;
+    uint64_t T_init = strtoull(sT, NULL, 10);
+    uint64_t T_prev_sub = T_init;
+    BIGNUM *x_sub = BN_dup(x_start);
+    char sx_sub[MOD_HEX + 1];
+    memcpy(sx_sub, sx_prev, sizeof(sx_sub));
+
+    bg_prove_job_t bg_job;
+    memset(&bg_job, 0, sizeof(bg_job));
+
+    int cur_buf = 0;
+    uint64_t M = 0, sub_epochs = 0, total_steps = 0;
     BIGNUM *y_std = BN_new();
-    double sqr_t0 = now_sec();
+    double sqr_t0 = now_sec(), sub_t0 = sqr_t0;
 
     while (1) {
-        if (M == cap) {
-            size_t new_cap = cap * 2;
+        if (M == cap[cur_buf]) {
+            size_t new_cap = cap[cur_buf] * 2;
             if (use_ifma) {
                 size_t new_sz = (sizeof(uint64_t[40]) * new_cap + 4095) & ~4095ULL;
                 uint64_t (*nc)[40] = xalloc_aligned(4096, new_sz);
                 madvise(nc, new_sz, MADV_HUGEPAGE);
-                memcpy(nc, C52, sizeof(uint64_t[40]) * cap);
-                free(C52);
-                C52 = nc;
+                memcpy(nc, C52_buf[cur_buf], sizeof(uint64_t[40]) * cap[cur_buf]);
+                free(C52_buf[cur_buf]);
+                C52_buf[cur_buf] = nc;
             } else {
-                C_bn = realloc(C_bn, sizeof(BIGNUM *) * new_cap);
+                C_bn_buf[cur_buf] = realloc(C_bn_buf[cur_buf], sizeof(BIGNUM *) * new_cap);
             }
-            cap = new_cap;
+            cap[cur_buf] = new_cap;
         }
 
         if (use_ifma) {
-            memcpy(C52[M++], X52, 40 * sizeof(uint64_t));
+            memcpy(C52_buf[cur_buf][M++], X52, 40 * sizeof(uint64_t));
 #if defined(__x86_64__)
             sqr_best->fn(X52, N52, inv52, BLOCK_SIZE);
 #endif
         } else {
-            C_bn[M++] = BN_dup(y_mont);
+            C_bn_buf[cur_buf][M++] = BN_dup(y_mont);
             for (uint64_t i = 0; i < BLOCK_SIZE; i++) {
                 BN_mod_mul_montgomery(y_mont, y_mont, y_mont, mont, ctx);
             }
         }
 
-        double total_elapsed = now_sec() - job_t0;
+        double now = now_sec();
+        double total_elapsed = now - job_t0;
+        double sub_elapsed = now - sub_t0;
         uint32_t w_est = choose_pip_w(M);
         uint32_t d_est = (uint32_t)((BLOCK_SIZE + w_est - 1) / w_est);
         double est_proof_muls = (double)d_est * ((double)M + 1.5 * (double)(1U << w_est));
         double est_proof_sec = (est_proof_muls / prove_muls_per_sec) * 1.20 + 15.0;
         if (total_elapsed + est_proof_sec >= budget_seconds) break;
+
+        double min_rem = (budget_seconds >= 1200.0) ? 120.0 : 5.0;
+        if (use_concurrent && sub_elapsed >= sub_epoch_sec && (budget_seconds - total_elapsed) > min_rem) {
+            if (bg_job.active) {
+                pthread_join(bg_job.tid, NULL);
+                bg_job.active = 0;
+                if (!bg_job.ok) exit(2);
+            }
+            uint64_t T_sub = M * BLOCK_SIZE;
+            uint64_t T_total_sub = T_prev_sub + T_sub;
+            total_steps += T_sub;
+#if defined(__x86_64__)
+            if (use_ifma) {
+                r52_to_bn(y_std, X52);
+                BN_mod_mul(y_std, y_std, bnR52inv, N, ctx);
+            } else
+#endif
+            {
+                BN_from_montgomery(y_std, y_mont, mont, ctx);
+            }
+            char sy_sub[MOD_HEX + 1];
+            bn_to_hex512(sy_sub, y_std);
+
+            memset(&bg_job, 0, sizeof(bg_job));
+            bg_job.active = 1;
+            bg_job.N = N;
+            bg_job.mont = mont;
+            bg_job.sN = sN;
+            memcpy(bg_job.sx, sx_sub, sizeof(bg_job.sx));
+            memcpy(bg_job.sy, sy_sub, sizeof(bg_job.sy));
+            bg_job.x_sub = x_sub; /* ownership transferred to bg_job */
+            bg_job.y_sub = BN_dup(y_std);
+            bg_job.T_window = T_sub;
+            bg_job.T_total = T_total_sub;
+            bg_job.M = M;
+            bg_job.use_ifma = use_ifma;
+            bg_job.bg_threads = bg_threads;
+            bg_job.bg_set = bg_set;
+            bg_job.C52 = C52_buf[cur_buf];
+            bg_job.N52 = N52;
+            bg_job.inv52 = inv52;
+            bg_job.one52 = one52;
+            bg_job.bnR52inv = bnR52inv;
+            bg_job.C_bn = C_bn_buf[cur_buf];
+
+            pthread_create(&bg_job.tid, NULL, bg_prove_worker, &bg_job);
+
+            sub_epochs++;
+            cur_buf ^= 1;
+            M = 0;
+            sub_t0 = now_sec();
+            T_prev_sub = T_total_sub;
+            x_sub = BN_dup(y_std);
+            memcpy(sx_sub, sy_sub, sizeof(sx_sub));
+        }
     }
     double sqr_dt = now_sec() - sqr_t0;
+
+    if (bg_job.active) {
+        pthread_join(bg_job.tid, NULL);
+        bg_job.active = 0;
+        if (!bg_job.ok) exit(2);
+    }
 
     if (has_orig_affinity) {
         sched_setaffinity(0, sizeof(orig_set), &orig_set);
     }
 
     uint64_t T_window = M * BLOCK_SIZE;
-    uint64_t T_total = T_prev + T_window;
+    uint64_t T_total = T_prev_sub + T_window;
+    total_steps += T_window;
 
 #if defined(__x86_64__)
     if (use_ifma) {
@@ -1291,47 +1492,35 @@ static void cmd_step(double budget_seconds, const char *req_kernel) {
         BN_from_montgomery(y_std, y_mont, mont, ctx);
     }
 
-    char sy_new[MOD_HEX + 1], spi[MOD_HEX + 1];
+    char sy_new[MOD_HEX + 1];
     bn_to_hex512(sy_new, y_std);
 
     double pr_t0 = now_sec();
-    generate_proof_pippenger(pi, N, mont, sN, sx_prev, sy_new, use_ifma, C52, N52,
-                             inv52, one52, bnR52inv, C_bn, M, ncpus, ctx);
+    generate_proof_pippenger(pi, N, mont, sN, sx_sub, sy_new, use_ifma, C52_buf[cur_buf], N52,
+                             inv52, one52, bnR52inv, C_bn_buf[cur_buf], M, ncpus, NULL, ctx);
     double pr_dt = now_sec() - pr_t0;
-    bn_to_hex512(spi, pi);
 
-    /* Harden against transient hardware faults before modifying state files */
-    if (!verify_proof_internal(N, x_start, y_std, pi, sN, sx_prev, sy_new, T_window, ctx)) {
-        fprintf(stderr, "ERROR: Internal proof verification failed (transient fault); aborting state write.\n");
+    if (!write_verified_epoch(N, x_sub, y_std, pi, sN, sx_sub, sy_new, T_window, T_total, ctx)) {
         exit(2);
     }
+    sub_epochs++;
 
-    printf("Engine: %s | Threads: %d | Steps: %llu (%.2f M/s) | Sqr: %.1fs | Proof: %.2fs (w=%u)\n",
-           engine_name, ncpus, (unsigned long long)T_window,
-           (T_window / sqr_dt) / 1e6, sqr_dt, pr_dt, choose_pip_w(M));
+    printf("Engine: %s | Threads: %d (bg=%d) | Sub-epochs: %llu | Steps: %llu (%.2f M/s) | Sqr: %.1fs | Final Proof: %.2fs (w=%u)\n",
+           engine_name, ncpus, bg_threads, (unsigned long long)sub_epochs,
+           (unsigned long long)total_steps, (total_steps / sqr_dt) / 1e6,
+           sqr_dt, pr_dt, choose_pip_w(M));
 
-    FILE *fs = fopen("state.json", "w");
-    if (!fs) { perror("fopen state.json"); exit(1); }
-    fprintf(fs, "{\n  \"T_total\": %llu,\n  \"T_window\": %llu,\n  \"x_start\": \"%s\",\n  \"y\": \"%s\",\n  \"pi\": \"%s\"\n}\n",
-            (unsigned long long)T_total, (unsigned long long)T_window, sx_prev, sy_new, spi);
-    fclose(fs);
-
-    uint8_t y_bin[MOD_BYTES], pi_bin[MOD_BYTES];
-    BN_bn2binpad(y_std, y_bin, MOD_BYTES);
-    BN_bn2binpad(pi, pi_bin, MOD_BYTES);
-    FILE *fe = fopen("epoch.bin", "ab");
-    if (!fe) { perror("fopen epoch.bin"); exit(1); }
-    fwrite(&T_total, sizeof(uint64_t), 1, fe);
-    fwrite(y_bin, 1, MOD_BYTES, fe);
-    fwrite(pi_bin, 1, MOD_BYTES, fe);
-    fclose(fe);
-
-    if (use_ifma) {
-        free(C52);
-    } else {
-        for (uint64_t k = 0; k < M; k++) BN_free(C_bn[k]);
-        free(C_bn);
+    for (int b = 0; b < num_bufs; b++) {
+        if (use_ifma) {
+            free(C52_buf[b]);
+        } else if (C_bn_buf[b]) {
+            if (b == cur_buf) {
+                for (uint64_t k = 0; k < M; k++) BN_free(C_bn_buf[b][k]);
+            }
+            free(C_bn_buf[b]);
+        }
     }
+    BN_free(x_sub);
     BN_free(bnOne); BN_free(bnX52); BN_free(bnR52inv); BN_free(bnR52);
     BN_free(y_std); BN_free(y_mont); BN_free(pi); BN_free(x_start); BN_free(N);
     BN_MONT_CTX_free(mont); BN_CTX_free(ctx);

@@ -1450,10 +1450,11 @@ static void cmd_step(double budget_seconds, const char *req_kernel) {
         uint32_t w_est = choose_pip_w(M);
         uint32_t d_est = (uint32_t)((BLOCK_SIZE + w_est - 1) / w_est);
         double est_proof_muls = (double)d_est * ((double)M + 1.5 * (double)(1U << w_est));
-        double est_proof_sec = (est_proof_muls / prove_muls_per_sec) * 1.20 + 15.0;
+        double pad_sec = (budget_seconds >= 300.0) ? 15.0 : 1.5;
+        double est_proof_sec = (est_proof_muls / prove_muls_per_sec) * 1.20 + pad_sec;
         if (total_elapsed + est_proof_sec >= budget_seconds) break;
 
-        double min_rem = (budget_seconds >= 1200.0) ? 30.0 : 5.0;
+        double min_rem = (budget_seconds >= 1200.0) ? 30.0 : 3.0;
         double rem_sec = budget_seconds - total_elapsed;
         int want_tail_cut = (budget_seconds >= 1200.0 && !tail_cut_done && rem_sec <= 240.0 && rem_sec > min_rem && sub_elapsed >= 120.0);
         if (use_concurrent && (sub_elapsed >= sub_epoch_sec || want_tail_cut) && rem_sec > min_rem) {

@@ -44,15 +44,20 @@ jobs:
 
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           echo "[GCC -march=native]" | tee -a "$GITHUB_STEP_SUMMARY"
-          OUT_GCC=$("$RUNNER_TEMP/vdf_gcc" bench | tee -a "$GITHUB_STEP_SUMMARY")
+          OUT_GCC=$("$RUNNER_TEMP/vdf_gcc" bench)
+          printf '%s\n' "$OUT_GCC" | tee -a "$GITHUB_STEP_SUMMARY"
+          OUT_GCCZ5=""
           if [ -x "$RUNNER_TEMP/vdf_gcc_z5" ]; then
             echo "[GCC -mtune=znver5]" | tee -a "$GITHUB_STEP_SUMMARY"
-            OUT_GCCZ5=$("$RUNNER_TEMP/vdf_gcc_z5" bench | tee -a "$GITHUB_STEP_SUMMARY")
+            OUT_GCCZ5=$("$RUNNER_TEMP/vdf_gcc_z5" bench)
+            printf '%s\n' "$OUT_GCCZ5" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           echo "[Clang -march=native]" | tee -a "$GITHUB_STEP_SUMMARY"
-          OUT_CLANG=$("$RUNNER_TEMP/vdf_clang" bench | tee -a "$GITHUB_STEP_SUMMARY")
+          OUT_CLANG=$("$RUNNER_TEMP/vdf_clang" bench)
+          printf '%s\n' "$OUT_CLANG" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "[Clang -mprefer-vector-width=512]" | tee -a "$GITHUB_STEP_SUMMARY"
-          OUT_CLANG512=$("$RUNNER_TEMP/vdf_clang_512" bench | tee -a "$GITHUB_STEP_SUMMARY")
+          OUT_CLANG512=$("$RUNNER_TEMP/vdf_clang_512" bench)
+          printf '%s\n' "$OUT_CLANG512" | tee -a "$GITHUB_STEP_SUMMARY"
 
           BEST_BIN="$RUNNER_TEMP/vdf_gcc"; BEST_COMP="gcc"; BEST_K=""; BEST_MS="0"
           for pair in "gcc:$RUNNER_TEMP/vdf_gcc:$OUT_GCC" "gcc_znver5:$RUNNER_TEMP/vdf_gcc_z5:$OUT_GCCZ5" "clang:$RUNNER_TEMP/vdf_clang:$OUT_CLANG" "clang_512:$RUNNER_TEMP/vdf_clang_512:$OUT_CLANG512"; do
@@ -67,7 +72,7 @@ jobs:
           echo "Selected: $BEST_COMP / $BEST_K ($BEST_MS M/s)" | tee -a "$GITHUB_STEP_SUMMARY"
 
           if [ -n "$HAS_IFMA" ]; then
-            "$BEST_BIN" bench-prover 16384 | tee -a "$GITHUB_STEP_SUMMARY"
+            "$BEST_BIN" bench-prover 4096 | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
           ALL_CPUS="0-$(( $(nproc) - 1 ))"

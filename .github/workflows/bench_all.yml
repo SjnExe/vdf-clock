@@ -20,49 +20,67 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install build tools and inspect CPU
+      - name: Inspect preinstalled tools, CPU, and OS environment
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libssl-dev clang llvm libomp-dev
+          echo "preinstalled clang: $(command -v clang || echo none) | gcc: $(command -v gcc || echo none)"
+          echo "THP: $(cat /sys/kernel/mm/transparent_hugepage/enabled || true)"
+          echo "cpu0 siblings: $(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list || true)"
           CPU_MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
           HAS_IFMA=$(grep -m1 -o 'avx512ifma' /proc/cpuinfo || true)
-          CORES=$(nproc)
-          echo "CPU: $CPU_MODEL | Cores: $CORES | IFMA: ${HAS_IFMA:-no}"
-          echo "### Runner Hardware" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **CPU:** \`$CPU_MODEL\` ($CORES cores)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **AVX-512 IFMA:** \`${HAS_IFMA:-no}\`" >> "$GITHUB_STEP_SUMMARY"
-          gcc --version | head -n 1
-          clang --version | head -n 1
+          echo "CPU: $CPU_MODEL | Cores: $(nproc) | IFMA: ${HAS_IFMA:-no}"
+          echo "### Runner: ${{ matrix.os }} — $CPU_MODEL" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Compile and run IFMA + EVEX {1to8} + HT-Safe benchmark matrix
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libssl-dev clang libomp-dev
+
+      - name: Compile bench_sys (Clang & GCC) and compare Baseline vs OS-Isolated + E2E IFMA Prover
         run: |
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "### AVX-512 IFMA Kernel & HT-Safe Concurrency Matrix" >> "$GITHUB_STEP_SUMMARY"
+          clang -O3 -march=native -flto -fopenmp bench/bench_sys.c -lcrypto -o "$RUNNER_TEMP/bench_sys_clang"
+          gcc -O3 -march=native -flto -fopenmp bench/bench_sys.c -lcrypto -o "$RUNNER_TEMP/bench_sys_gcc"
+
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "=== 1. Baseline (No OS Isolation) — Clang ===" | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/bench_sys_clang" sqr | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 1. GCC -O3 -march=native -flto
-          gcc -O3 -march=native -flto -fopenmp bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_gcc"
-          "$RUNNER_TEMP/bench_gcc" "gcc -O3 -march=native -flto" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "--- GCC ifma_cios_evex_1to8 asm sample ---"
-          objdump -d "$RUNNER_TEMP/bench_gcc" | awk '/ifma_cios_evex_1to8/{f=1} f{print; if(++c>40) exit}' || true
+          echo "=== 2. Baseline (No OS Isolation) — GCC ===" | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/bench_sys_gcc" sqr | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 2. GCC PGO
-          mkdir -p "$RUNNER_TEMP/pgo_gcc"
-          gcc -O3 -march=native -flto -fopenmp -fprofile-generate="$RUNNER_TEMP/pgo_gcc" bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_gcc_pgo_gen"
-          "$RUNNER_TEMP/bench_gcc_pgo_gen" "pgo-train" >/dev/null
-          gcc -O3 -march=native -flto -fopenmp -fprofile-use="$RUNNER_TEMP/pgo_gcc" bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_gcc_pgo"
-          "$RUNNER_TEMP/bench_gcc_pgo" "gcc -O3 -march=native -flto (PGO)" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Find CPUs NOT sharing Core 0 with cpu0 (e.g. "2,3" or "1,2,3")
+          SIB=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list || echo "0")
+          OTHER_CPUS=$(python3 -c '
+import sys, os
+sib = set()
+for part in sys.argv[1].replace(",", " ").split():
+    if "-" in part:
+        a, b = map(int, part.split("-"))
+        sib.update(range(a, b + 1))
+    elif part.isdigit():
+        sib.add(int(part))
+others = [str(c) for c in range(os.cpu_count() or 4) if c not in sib]
+print(" ".join(others) if others else "1")
+' "$SIB")
+          echo "Moving user.slice & system.slice off Core 0 (siblings: $SIB) onto CPUs: $OTHER_CPUS" | tee -a "$GITHUB_STEP_SUMMARY"
+          sudo systemctl stop snapd.service irqbalance.service containerd.service docker.service 2>/dev/null || true
+          sudo systemctl set-property --runtime user.slice AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime system.slice AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime init.scope AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
 
-          # 3. Clang -O3 -march=native -flto
-          clang -O3 -march=native -flto -fopenmp bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_clang"
-          "$RUNNER_TEMP/bench_clang" "clang -O3 -march=native -flto" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "=== 3. OS-Isolated Core 0 (vdf.slice + FIFO 50 + mlockall) — Clang ===" | tee -a "$GITHUB_STEP_SUMMARY"
+          sudo systemd-run --quiet --wait --pipe --collect --working-directory="$PWD" \
+            -p Slice=vdf.slice -p AllowedCPUs=0 -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=50 \
+            "$RUNNER_TEMP/bench_sys_clang" sqr | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 4. Clang PGO
-          mkdir -p "$RUNNER_TEMP/pgo_clang"
-          clang -O3 -march=native -flto -fopenmp -fprofile-generate="$RUNNER_TEMP/pgo_clang" bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_clang_pgo_gen"
-          LLVM_PROFILE_FILE="$RUNNER_TEMP/pgo_clang/default_%m.profraw" "$RUNNER_TEMP/bench_clang_pgo_gen" "pgo-train" >/dev/null
-          llvm-profdata merge -output="$RUNNER_TEMP/pgo_clang/default.profdata" "$RUNNER_TEMP/pgo_clang"/*.profraw
-          clang -O3 -march=native -flto -fopenmp -fprofile-use="$RUNNER_TEMP/pgo_clang/default.profdata" bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_clang_pgo"
-          "$RUNNER_TEMP/bench_clang_pgo" "clang -O3 -march=native -flto (PGO)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "=== 4. OS-Isolated Core 0 (vdf.slice + FIFO 50 + mlockall) — GCC ===" | tee -a "$GITHUB_STEP_SUMMARY"
+          sudo systemd-run --quiet --wait --pipe --collect --working-directory="$PWD" \
+            -p Slice=vdf.slice -p AllowedCPUs=0 -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=50 \
+            "$RUNNER_TEMP/bench_sys_gcc" sqr | tee -a "$GITHUB_STEP_SUMMARY"
 
+          # Restore full CPUs for 4-core E2E IFMA Prover benchmark
+          ALL_CPUS="0-$(( $(nproc) - 1 ))"
+          sudo systemctl set-property --runtime user.slice AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime system.slice AllowedCPUS="$ALL_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime init.scope AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
+
+          echo "=== 5. Full E2E IFMA Prover (M=16384, T=536.87M) ===" | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/bench_sys_clang" prover | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"

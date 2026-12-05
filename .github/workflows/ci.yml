@@ -25,8 +25,8 @@ jobs:
           if [ ! -f /usr/include/openssl/bn.h ]; then
             sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
           fi
-          gcc -O3 -Wall -Wextra -Werror -march=native -flto -falign-functions=64 -falign-loops=64 -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
-          clang -O3 -Wall -Wextra -Werror -march=native -flto -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_clang"
+          gcc -O3 -Wall -Wextra -Werror -march=native -flto -falign-functions=64 -falign-loops=64 -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
+          clang -O3 -Wall -Wextra -Werror -march=native -flto -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_clang"
 
       - name: Verify existing chain state
         run: |
@@ -69,6 +69,7 @@ jobs:
           sudo systemd-run --quiet --wait --pipe --collect --working-directory="$WORK" \
             -p Slice=vdf.slice -p AllowedCPUs="$ALL_CPUS" \
             -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=50 \
+            -E VDF_SUB_EPOCH_SEC=15 \
             "$BEST_BIN" step 60 "$BEST_K" | tee -a "$GITHUB_STEP_SUMMARY"
 
           sudo systemctl set-property --runtime user.slice AllowedCPUs="$ALL_CPUS" 2>/dev/null || true

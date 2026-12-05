@@ -1127,6 +1127,7 @@ ifma_asm_sos_r2:
     imulq %r8, %r9
     andq %r11, %r9
     movq %r9, 960(%rsp)
+    movq %r8, 968(%rsp)
 
     vmovdqa64 0(%rsi), %zmm5
     vmovdqa64 64(%rsi), %zmm6
@@ -1181,7 +1182,7 @@ ifma_asm_sos_r2:
     vmovdqa64 768(%rsp), %zmm3
     vmovdqa64 832(%rsp), %zmm4
     vmovdqa64 896(%rsp), %zmm25
-    vmovdqa64 %zmm20,    %zmm24
+    vpbroadcastq 968(%rsp), %zmm24
     vpbroadcastq 960(%rsp), %zmm31
 
     REDC2_CHUNK 320

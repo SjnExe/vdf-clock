@@ -186,8 +186,7 @@ jobs:
           if [ "$BUDGET" -lt 60 ]; then BUDGET=60; fi
           T_START=$(date +%s)
           if ! sudo systemd-run --quiet --wait --pipe --collect --working-directory="$PWD" \
-              -p Slice=vdf.slice -p AllowedCPUs="$ALL_CPUS" \
-              -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=50 \
+              -p Slice=vdf.slice -p AllowedCPUs="$ALL_CPUS" -p Nice=-20 \
               setarch x86_64 -R "$BEST_BIN" step "$BUDGET" "$BEST_KERNEL" | tee -a "$GITHUB_STEP_SUMMARY"; then
             ELAPSED=$(( $(date +%s) - T_START ))
             REM=$(( DEADLINE_TS - $(date +%s) - 35 ))

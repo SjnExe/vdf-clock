@@ -8,7 +8,7 @@ on:
         required: false
         default: '1'
   schedule:
-    - cron: '17 */3 * * *'
+    - cron: '17 */6 * * *'
 
 permissions:
   contents: write
@@ -72,7 +72,7 @@ jobs:
           path: |
             ${{ runner.temp }}/vdf_gcc
             ${{ runner.temp }}/vdf_clang
-          key: vdf-bins-${{ runner.os }}-${{ steps.silicon.outputs.tag }}-${{ hashFiles('vdf.c', 'ifma_asm.S') }}
+          key: vdf-bins-v2-${{ runner.os }}-${{ steps.silicon.outputs.tag }}-${{ hashFiles('vdf.c', 'ifma_asm.S') }}
 
       - name: Clean unused/stale GitHub Actions caches
         if: always() && steps.silicon.outputs.skip != 'true'
@@ -81,7 +81,7 @@ jobs:
           ACTIVE_HASH: ${{ hashFiles('vdf.c', 'ifma_asm.S') }}
         run: |
           gh cache list --repo "${{ github.repository }}" --limit 50 --json id,key \
-            --jq ".[] | select(.key | contains(\"$ACTIVE_HASH\") | not) | .id" | \
+            --jq ".[] | select(((.key | startswith(\"vdf-bins-v2-\")) and (.key | contains(\"$ACTIVE_HASH\"))) | not) | .id" | \
             xargs -r -n1 -I{} gh cache delete {} --repo "${{ github.repository }}" || true
 
       - name: Compile dual GCC & Clang VDF engines (if cache miss)
@@ -90,8 +90,8 @@ jobs:
           if [ ! -f /usr/include/openssl/bn.h ]; then
             sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
           fi
-          gcc -O3 -march=native -flto -falign-functions=64 -falign-loops=64 -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
-          clang -O3 -march=native -flto -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_clang"
+          gcc -O3 -Wno-psabi -march=native -flto -falign-functions=64 -falign-loops=64 -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
+          clang -O3 -march=native -mprefer-vector-width=512 -flto -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_clang"
 
       - name: Initialize genesis if missing
         if: steps.silicon.outputs.skip != 'true'
@@ -139,9 +139,10 @@ jobs:
           echo "kernel=$BEST_K" >> "$GITHUB_OUTPUT"
           echo "rate=$BEST_MS" >> "$GITHUB_OUTPUT"
 
-          # Attempt 1: hunt top-tier silicon (>= 2.95 M/s, e.g. EPYC 9V45 / fast 9V74); Attempt 2: accept >= 2.55 M/s; Attempt >= 3: always proceed
-          IS_SLOW=$(awk -v r="${BEST_MS:-0}" -v a="${ATTEMPT:-1}" 'BEGIN { print ((a == 1 && r < 2.95) || (a == 2 && r < 2.55)) ? 1 : 0 }')
-          if [ "$IS_SLOW" -eq 1 ] && [ "$ATTEMPT" -lt 3 ]; then
+          # DP optimal-stopping equilibrium (K_max=4, gap c=45s, T=21350s):
+          # Attempt 1-2 hunt Zen 5 (>= 3.60 M/s), Attempt 3 accepts Zen 4 / Granite Rapids (>= 3.00 M/s), Attempt 4 proceeds
+          IS_SLOW=$(awk -v r="${BEST_MS:-0}" -v a="${ATTEMPT:-1}" 'BEGIN { print ((a <= 2 && r < 3.60) || (a == 3 && r < 3.00)) ? 1 : 0 }')
+          if [ "$IS_SLOW" -eq 1 ] && [ "$ATTEMPT" -lt 4 ]; then
             NEXT_ATTEMPT=$((ATTEMPT + 1))
             echo "Sub-optimal silicon (${BEST_MS} M/s on attempt $ATTEMPT); re-triggering attempt $NEXT_ATTEMPT..."
             if gh workflow run vdf.yml -R "${{ github.repository }}" -f attempt="$NEXT_ATTEMPT"; then
@@ -170,7 +171,7 @@ jobs:
           # Fence OS services, kernel workqueues, IRQs, RT throttle & swap away from Core 0
           sudo systemctl stop snapd.service irqbalance.service containerd.service docker.service 2>/dev/null || true
           sudo swapoff -a 2>/dev/null || true
-          sudo sysctl -qw kernel.sched_rt_runtime_us=-1 kernel.numa_balancing=0 vm.stat_interval=60 2>/dev/null || true
+          sudo sysctl -qw kernel.numa_balancing=0 vm.stat_interval=60 2>/dev/null || true
           echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null 2>&1 || true
           for wq in /sys/devices/virtual/workqueue/cpumask /sys/bus/workqueue/devices/*/cpumask; do
             echo "$OTHER_MASK" | sudo tee "$wq" >/dev/null 2>&1 || true

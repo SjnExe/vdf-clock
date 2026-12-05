@@ -15,61 +15,31 @@ jobs:
       matrix:
         os: [ubuntu-26.04, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Inspect preinstalled tools, CPU, and OS environment
+      - name: Install OpenSSL headers and inspect CPU
         run: |
-          echo "preinstalled clang: $(command -v clang || echo none) | gcc: $(command -v gcc || echo none)"
-          echo "THP: $(cat /sys/kernel/mm/transparent_hugepage/enabled || true)"
-          echo "cpu0 siblings: $(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list || true)"
+          if [ ! -f /usr/include/openssl/bn.h ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
+          fi
           CPU_MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
           HAS_IFMA=$(grep -m1 -o 'avx512ifma' /proc/cpuinfo || true)
           echo "CPU: $CPU_MODEL | Cores: $(nproc) | IFMA: ${HAS_IFMA:-no}"
           echo "### Runner: ${{ matrix.os }} — $CPU_MODEL" >> "$GITHUB_STEP_SUMMARY"
 
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libssl-dev clang libomp-dev
-
-      - name: Compile bench_sys (Clang & GCC) and compare Baseline vs OS-Isolated + E2E IFMA Prover
+      - name: Benchmark Deep Squaring + Flag Combinations + Prefetched Prover (M=16384)
         run: |
-          clang -O3 -march=native -flto -fopenmp bench/bench_sys.c -lcrypto -o "$RUNNER_TEMP/bench_sys_clang"
-          gcc -O3 -march=native -flto -fopenmp bench/bench_sys.c -lcrypto -o "$RUNNER_TEMP/bench_sys_gcc"
-
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "=== 1. Baseline (No OS Isolation) — Clang ===" | tee -a "$GITHUB_STEP_SUMMARY"
-          "$RUNNER_TEMP/bench_sys_clang" sqr | tee -a "$GITHUB_STEP_SUMMARY"
+          gcc -O3 -march=native -flto -pthread bench/bench_perf2.c -lcrypto -o "$RUNNER_TEMP/b_gcc"
+          gcc -O3 -march=native -flto -falign-functions=64 -falign-loops=64 -pthread bench/bench_perf2.c -lcrypto -o "$RUNNER_TEMP/b_gcc_al"
+          clang -O3 -march=native -flto -pthread bench/bench_perf2.c -lcrypto -o "$RUNNER_TEMP/b_clang"
+          clang -O3 -march=native -flto -mprefer-vector-width=512 -pthread bench/bench_perf2.c -lcrypto -o "$RUNNER_TEMP/b_clang_512"
 
-          echo "=== 2. Baseline (No OS Isolation) — GCC ===" | tee -a "$GITHUB_STEP_SUMMARY"
-          "$RUNNER_TEMP/bench_sys_gcc" sqr | tee -a "$GITHUB_STEP_SUMMARY"
-
-          # Find CPUs NOT sharing Core 0 with cpu0 (e.g. "2 3" or "1 2 3")
-          SIB=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list || echo "0")
-          OTHER_CPUS=$(python3 -c "import sys,os; sib=set(); [sib.update(range(int(p.split('-')[0]),int(p.split('-')[1])+1) if '-' in p else [int(p)]) for p in sys.argv[1].replace(',',' ').split() if p]; print(' '.join(str(c) for c in range(os.cpu_count() or 4) if c not in sib) or '1')" "$SIB")
-          echo "Moving user.slice & system.slice off Core 0 (siblings: $SIB) onto CPUs: $OTHER_CPUS" | tee -a "$GITHUB_STEP_SUMMARY"
-          sudo systemctl stop snapd.service irqbalance.service containerd.service docker.service 2>/dev/null || true
-          sudo systemctl set-property --runtime user.slice AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
-          sudo systemctl set-property --runtime system.slice AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
-          sudo systemctl set-property --runtime init.scope AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
-
-          echo "=== 3. OS-Isolated Core 0 (vdf.slice + FIFO 50 + mlockall) — Clang ===" | tee -a "$GITHUB_STEP_SUMMARY"
-          sudo systemd-run --quiet --wait --pipe --collect --working-directory="$PWD" \
-            -p Slice=vdf.slice -p AllowedCPUs=0 -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=50 \
-            "$RUNNER_TEMP/bench_sys_clang" sqr | tee -a "$GITHUB_STEP_SUMMARY"
-
-          echo "=== 4. OS-Isolated Core 0 (vdf.slice + FIFO 50 + mlockall) — GCC ===" | tee -a "$GITHUB_STEP_SUMMARY"
-          sudo systemd-run --quiet --wait --pipe --collect --working-directory="$PWD" \
-            -p Slice=vdf.slice -p AllowedCPUs=0 -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=50 \
-            "$RUNNER_TEMP/bench_sys_gcc" sqr | tee -a "$GITHUB_STEP_SUMMARY"
-
-          # Restore full CPUs for 4-core E2E IFMA Prover benchmark
-          ALL_CPUS="0-$(( $(nproc) - 1 ))"
-          sudo systemctl set-property --runtime user.slice AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
-          sudo systemctl set-property --runtime system.slice AllowedCPUS="$ALL_CPUS" 2>/dev/null || true
-          sudo systemctl set-property --runtime init.scope AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
-
-          echo "=== 5. Full E2E IFMA Prover (M=16384, T=536.87M) ===" | tee -a "$GITHUB_STEP_SUMMARY"
-          "$RUNNER_TEMP/bench_sys_clang" prover | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/b_gcc" "gcc -O3 -march=native -flto" | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/b_gcc_al" "gcc -O3 -march=native -flto -falign=64" | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/b_clang" "clang -O3 -march=native -flto" | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/b_clang_512" "clang -O3 -march=native -flto -mprefer-512" prover | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"

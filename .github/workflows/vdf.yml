@@ -139,9 +139,9 @@ jobs:
           echo "kernel=$BEST_K" >> "$GITHUB_OUTPUT"
           echo "rate=$BEST_MS" >> "$GITHUB_OUTPUT"
 
-          # DP optimal-stopping equilibrium (K_max=4, gap c=45s, T=21350s):
-          # Attempt 1-2 hunt Zen 5 (>= 3.60 M/s), Attempt 3 accepts Zen 4 / Granite Rapids (>= 3.00 M/s), Attempt 4 proceeds
-          IS_SLOW=$(awk -v r="${BEST_MS:-0}" -v a="${ATTEMPT:-1}" 'BEGIN { print ((a <= 2 && r < 3.60) || (a == 3 && r < 3.00)) ? 1 : 0 }')
+          # DP optimal-stopping equilibrium for pipe14_u40 (K_max=4, gap c=45s, T=21350s; eq ~4.72-5.15 M/s):
+          # Attempt 1-2 hunt Zen 5 (>= 4.50 M/s; 9V45 hits ~6.05), Attempt 3 accepts Zen 4 / Granite Rapids (>= 3.60 M/s; 6975P hits ~3.95), Attempt 4 proceeds
+          IS_SLOW=$(awk -v r="${BEST_MS:-0}" -v a="${ATTEMPT:-1}" 'BEGIN { print ((a <= 2 && r < 4.50) || (a == 3 && r < 3.60)) ? 1 : 0 }')
           if [ "$IS_SLOW" -eq 1 ] && [ "$ATTEMPT" -lt 4 ]; then
             NEXT_ATTEMPT=$((ATTEMPT + 1))
             echo "Sub-optimal silicon (${BEST_MS} M/s on attempt $ATTEMPT); re-triggering attempt $NEXT_ATTEMPT..."

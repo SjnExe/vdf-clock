@@ -49,11 +49,10 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Prune completed workflow history and stale caches
+      - name: Prune completed workflow history
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          KEEP_PREFIX: vdf-bins-${{ runner.os }}-
         run: |
           gh api "repos/${{ github.repository }}/actions/runs?per_page=50" \
             --jq ".workflow_runs[] | select(.id != ${{ github.run_id }} and .status == \"completed\") | .id" | \

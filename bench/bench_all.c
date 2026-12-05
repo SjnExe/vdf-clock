@@ -1,6 +1,5 @@
 // Comprehensive VDF 2048-bit Modular Squaring & Prover Benchmark
 #define _GNU_SOURCE
-#include <omp.h>
 #include <openssl/bn.h>
 #include <openssl/evp.h>
 #include <sched.h>
@@ -714,6 +713,88 @@ static void ifma_sym_block8(uint64_t a[48], const uint64_t N[48], const uint64_t
     _mm512_store_si512(a + 16, a2); _mm512_store_si512(a + 24, a3);
     _mm512_store_si512(a + 32, a4);
 }
+
+/* 4D. NEW: Critical-Path-Optimized AVX-512 IFMA CIOS
+ * Schedules alignr + madd52hi(a) + madd52hi(n) in parallel with vc0 computation,
+ * removing 8 cycles of serial latency per limb (320 cycles/step)! */
+#define CIOS_FAST_STEP(areg, idx_k) do { \
+    __m512i vai = _mm512_permutexvar_epi64(idx_k, areg); \
+    __m512i t0_a = _mm512_madd52lo_epu64(t0, vai, a0); \
+    __m512i vm = _mm512_madd52lo_epu64(zero, t0_a, vinv); \
+    t1 = _mm512_madd52lo_epu64(t1, vai, a1); \
+    t2 = _mm512_madd52lo_epu64(t2, vai, a2); \
+    t3 = _mm512_madd52lo_epu64(t3, vai, a3); \
+    t4 = _mm512_madd52lo_epu64(t4, vai, a4); \
+    vm = _mm512_permutexvar_epi64(zero, vm); \
+    __m512i t0_n = _mm512_madd52lo_epu64(t0_a, vm, n0); \
+    __m512i vc = _mm512_maskz_srli_epi64(0x01, t0_n, 52); \
+    t1 = _mm512_madd52lo_epu64(t1, vm, n1); \
+    t2 = _mm512_madd52lo_epu64(t2, vm, n2); \
+    t3 = _mm512_madd52lo_epu64(t3, vm, n3); \
+    t4 = _mm512_madd52lo_epu64(t4, vm, n4); \
+    __m512i s0 = _mm512_alignr_epi64(t1, t0_n, 1); \
+    t1 = _mm512_alignr_epi64(t2, t1, 1); \
+    t2 = _mm512_alignr_epi64(t3, t2, 1); \
+    t3 = _mm512_alignr_epi64(t4, t3, 1); \
+    t4 = _mm512_alignr_epi64(zero, t4, 1); \
+    s0 = _mm512_madd52hi_epu64(s0, vai, a0); \
+    s0 = _mm512_madd52hi_epu64(s0, vm, n0); \
+    t1 = _mm512_madd52hi_epu64(t1, vai, a1); \
+    t2 = _mm512_madd52hi_epu64(t2, vai, a2); \
+    t3 = _mm512_madd52hi_epu64(t3, vai, a3); \
+    t4 = _mm512_madd52hi_epu64(t4, vai, a4); \
+    t1 = _mm512_madd52hi_epu64(t1, vm, n1); \
+    t2 = _mm512_madd52hi_epu64(t2, vm, n2); \
+    t3 = _mm512_madd52hi_epu64(t3, vm, n3); \
+    t4 = _mm512_madd52hi_epu64(t4, vm, n4); \
+    t0 = _mm512_add_epi64(s0, vc); \
+} while (0)
+
+__attribute__((target("avx512f,avx512ifma,avx512vl")))
+static void ifma_cios_fast(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
+    __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
+    __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
+    __m512i n4 = _mm512_load_si512(N + 32);
+    __m512i a0 = _mm512_load_si512(a + 0), a1 = _mm512_load_si512(a + 8);
+    __m512i a2 = _mm512_load_si512(a + 16), a3 = _mm512_load_si512(a + 24);
+    __m512i a4 = _mm512_load_si512(a + 32);
+    __m512i vinv = _mm512_set1_epi64((long long)inv52);
+    __m512i vmask52 = _mm512_set1_epi64((long long)MASK52);
+    __m512i vnot52 = _mm512_set1_epi64((long long)~MASK52);
+    __m512i zero = _mm512_setzero_si512();
+    __m512i idx[8];
+    for (int j = 0; j < 8; j++) idx[j] = _mm512_set1_epi64(j);
+
+    for (uint64_t s = 0; s < steps; s++) {
+        __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
+        for (int k = 0; k < 8; k++) CIOS_FAST_STEP(a0, idx[k]);
+        for (int k = 0; k < 8; k++) CIOS_FAST_STEP(a1, idx[k]);
+        for (int k = 0; k < 8; k++) CIOS_FAST_STEP(a2, idx[k]);
+        for (int k = 0; k < 8; k++) CIOS_FAST_STEP(a3, idx[k]);
+        for (int k = 0; k < 8; k++) CIOS_FAST_STEP(a4, idx[k]);
+
+        do {
+            __m512i c0 = _mm512_srli_epi64(t0, 52), c1 = _mm512_srli_epi64(t1, 52);
+            __m512i c2 = _mm512_srli_epi64(t2, 52), c3 = _mm512_srli_epi64(t3, 52);
+            __m512i c4 = _mm512_srli_epi64(t4, 52);
+            t0 = _mm512_and_si512(t0, vmask52); t1 = _mm512_and_si512(t1, vmask52);
+            t2 = _mm512_and_si512(t2, vmask52); t3 = _mm512_and_si512(t3, vmask52);
+            t4 = _mm512_and_si512(t4, vmask52);
+            t4 = _mm512_add_epi64(t4, _mm512_alignr_epi64(c4, c3, 7));
+            t3 = _mm512_add_epi64(t3, _mm512_alignr_epi64(c3, c2, 7));
+            t2 = _mm512_add_epi64(t2, _mm512_alignr_epi64(c2, c1, 7));
+            t1 = _mm512_add_epi64(t1, _mm512_alignr_epi64(c1, c0, 7));
+            t0 = _mm512_add_epi64(t0, _mm512_alignr_epi64(c0, zero, 7));
+        } while (_mm512_test_epi64_mask(t0, vnot52) | _mm512_test_epi64_mask(t1, vnot52) |
+                 _mm512_test_epi64_mask(t2, vnot52) | _mm512_test_epi64_mask(t3, vnot52) |
+                 _mm512_test_epi64_mask(t4, vnot52));
+
+        a0 = t0; a1 = t1; a2 = t2; a3 = t3; a4 = t4;
+    }
+    _mm512_store_si512(a + 0, a0); _mm512_store_si512(a + 8, a1);
+    _mm512_store_si512(a + 16, a2); _mm512_store_si512(a + 24, a3);
+    _mm512_store_si512(a + 32, a4);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -898,6 +979,22 @@ int main(int argc, char **argv) {
                    "ifma_sym_block8", (BENCH_STEPS / dt) / 1e6, dt * 1e9 / BENCH_STEPS);
         } else {
             printf("  %-24s | FAIL\n", "ifma_sym_block8");
+        }
+
+        /* 4D. ifma_cios_fast */
+        bn_to_r52(X52, bnX52);
+        ifma_cios_fast(X52, N52, inv52, CHECK_STEPS);
+        r52_to_bn(y, X52);
+        BN_mod_mul(y, y, bnR52inv, N, ctx);
+        if (BN_cmp(y, ref_y) == 0) {
+            ifma_cios_fast(X52, N52, inv52, 10000);
+            double t0 = now_sec();
+            ifma_cios_fast(X52, N52, inv52, BENCH_STEPS);
+            double dt = now_sec() - t0;
+            printf("  %-24s | PASS | %.3f M/s | %.1f ns/step\n",
+                   "ifma_cios_fast", (BENCH_STEPS / dt) / 1e6, dt * 1e9 / BENCH_STEPS);
+        } else {
+            printf("  %-24s | FAIL\n", "ifma_cios_fast");
         }
 
         BN_free(bnR52); BN_free(bnR52inv); BN_free(bnX52); BN_free(y);

@@ -393,7 +393,7 @@ static void ifma_cios_mem_pair(uint64_t a[48], const uint64_t N[48], uint64_t in
  * Kernel 5: Explicit EVEX {1to8} Inline Assembly CIOS (portable GCC/Clang)
  * Forces hardware {1to8} broadcast directly inside vpmadd52 instructions!
  * ========================================================================= */
-__attribute__((target("avx512f,avx512ifma,avx512vl")))
+__attribute__((noinline, target("avx512f,avx512ifma,avx512vl")))
 static void ifma_cios_evex_1to8(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
     __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
     __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
@@ -421,7 +421,7 @@ static void ifma_cios_evex_1to8(uint64_t a[48], const uint64_t N[48], uint64_t i
                 "vpmadd52luq (%[ap])%{1to8%}, %[a3], %[t3]\n\t"
                 "vpmadd52luq (%[ap])%{1to8%}, %[a4], %[t4]\n\t"
                 : [t0] "+v"(t0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4)
-                : [ap] "r"(ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4)
+                : [ap] "r"(ap), "m"(*ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4)
             );
             __m512i vm = _mm512_madd52lo_epu64(zero, t0, vinv);
             vm = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vm));
@@ -444,7 +444,7 @@ static void ifma_cios_evex_1to8(uint64_t a[48], const uint64_t N[48], uint64_t i
                 "vpmadd52huq (%[ap])%{1to8%}, %[a3], %[t3]\n\t"
                 "vpmadd52huq (%[ap])%{1to8%}, %[a4], %[t4]\n\t"
                 : [t0] "+v"(t0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4)
-                : [ap] "r"(ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4)
+                : [ap] "r"(ap), "m"(*ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4)
             );
             t0 = _mm512_madd52hi_epu64(t0, vm, n0);
             t1 = _mm512_madd52hi_epu64(t1, vm, n1);

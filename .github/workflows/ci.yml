@@ -1,0 +1,96 @@
+name: CI Verification & Auto-Tune Smoke Test
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install OpenSSL headers and compile GCC + Clang variants
+        run: |
+          if [ ! -f /usr/include/openssl/bn.h ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
+          fi
+          gcc -O3 -Wall -Wextra -Werror -Wno-psabi -march=native -flto -falign-functions=64 -falign-loops=64 -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
+          clang -O3 -Wall -Wextra -Werror -march=native -mprefer-vector-width=512 -flto -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_clang"
+
+      - name: Verify existing chain state
+        run: |
+          "$RUNNER_TEMP/vdf_gcc" verify
+          "$RUNNER_TEMP/vdf_clang" verify
+
+      - name: Auto-select compiler & kernel and run 40s OS-isolated E2E step + verify
+        run: |
+          set -o pipefail
+          CPU_MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
+          HAS_IFMA=$(grep -m1 -o 'avx512ifma' /proc/cpuinfo || true)
+          echo "CPU: $CPU_MODEL | IFMA: ${HAS_IFMA:-no} | gcc: $(gcc --version | head -n1) | clang: $(clang --version | head -n1) | kernel: $(uname -r)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "[GCC]" | tee -a "$GITHUB_STEP_SUMMARY"
+          OUT_GCC=$("$RUNNER_TEMP/vdf_gcc" bench)
+          printf '%s\n' "$OUT_GCC" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "[Clang -mprefer-vector-width=512]" | tee -a "$GITHUB_STEP_SUMMARY"
+          OUT_CLANG=$("$RUNNER_TEMP/vdf_clang" bench)
+          printf '%s\n' "$OUT_CLANG" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          GCC_K=$(echo "$OUT_GCC" | sed -n 's/.*BEST_KERNEL=\([^ ]*\).*/\1/p')
+          GCC_MS=$(echo "$OUT_GCC" | sed -n 's/.*BEST_MS=\([0-9.]*\).*/\1/p')
+          CLANG_K=$(echo "$OUT_CLANG" | sed -n 's/.*BEST_KERNEL=\([^ ]*\).*/\1/p')
+          CLANG_MS=$(echo "$OUT_CLANG" | sed -n 's/.*BEST_MS=\([0-9.]*\).*/\1/p')
+          USE_CLANG=$(awk -v g="${GCC_MS:-0}" -v c="${CLANG_MS:-0}" 'BEGIN { print (c > g) ? 1 : 0 }')
+          if [ "$USE_CLANG" -eq 1 ]; then
+            BEST_BIN="$RUNNER_TEMP/vdf_clang"; BEST_K="$CLANG_K"; BEST_COMP="clang"; BEST_MS="$CLANG_MS"
+          else
+            BEST_BIN="$RUNNER_TEMP/vdf_gcc"; BEST_K="$GCC_K"; BEST_COMP="gcc"; BEST_MS="$GCC_MS"
+          fi
+          echo "Selected: $BEST_COMP / $BEST_K ($BEST_MS M/s)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          ALL_CPUS="0-$(( $(nproc) - 1 ))"
+          SIB=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list 2>/dev/null || echo "0")
+          OTHER_CPUS=$(python3 -c "import sys,os; sib=set(); [sib.update(range(int(p.split('-')[0]),int(p.split('-')[1])+1) if '-' in p else [int(p)]) for p in sys.argv[1].replace(',',' ').split() if p]; print(' '.join(str(c) for c in range(os.cpu_count() or 4) if c not in sib) or '1')" "$SIB" 2>/dev/null || echo "1")
+          OTHER_COMMA=$(echo "$OTHER_CPUS" | tr ' ' ',')
+          OTHER_MASK=$(python3 -c "import sys; m=sum(1<<int(c) for c in sys.argv[1].split()); print(f'{m:x}')" "$OTHER_CPUS" 2>/dev/null || echo "c")
+
+          sudo systemctl stop snapd.service irqbalance.service containerd.service docker.service 2>/dev/null || true
+          sudo swapoff -a 2>/dev/null || true
+          sudo sysctl -qw kernel.numa_balancing=0 vm.stat_interval=60 2>/dev/null || true
+          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null 2>&1 || true
+          for wq in /sys/devices/virtual/workqueue/cpumask /sys/bus/workqueue/devices/*/cpumask; do
+            echo "$OTHER_MASK" | sudo tee "$wq" >/dev/null 2>&1 || true
+          done
+          for irq in /proc/irq/[0-9]*/smp_affinity_list; do
+            echo "$OTHER_COMMA" | sudo tee "$irq" >/dev/null 2>&1 || true
+          done
+          sudo systemctl set-property --runtime user.slice AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime system.slice AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime init.scope AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
+
+          WORK="$RUNNER_TEMP/e2e_work"; mkdir -p "$WORK"; cp genesis.json state.json epoch.bin "$WORK/"
+          pushd "$WORK" >/dev/null
+          sudo systemd-run --quiet --wait --pipe --collect --working-directory="$WORK" \
+            -p Slice=vdf.slice -p AllowedCPUs="$ALL_CPUS" -p Nice=-20 \
+            -E VDF_SUB_EPOCH_SEC=10 \
+            setarch x86_64 -R "$BEST_BIN" step 35 "$BEST_K" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          sudo systemctl set-property --runtime user.slice AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime system.slice AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
+          sudo systemctl set-property --runtime init.scope AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
+
+          "$BEST_BIN" verify | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          popd >/dev/null

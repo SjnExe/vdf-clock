@@ -625,6 +625,8 @@ extern void ifma_asm_u40_xmmvc(uint64_t a[48], const uint64_t N[48], uint64_t in
 extern void ifma_asm_parhi_u40(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps);
 extern void ifma_asm_sos_r1(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps);
 extern void ifma_asm_sos_r2(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps);
+extern void ifma_asm_pipe15_u40(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps);
+extern void ifma_asm_pipe14_u40(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps);
 #endif
 
 typedef struct {
@@ -643,6 +645,8 @@ static const sqr_candidate_t IFMA_CANDIDATES[] = {
     {"ifma_asm_parhi_u40", ifma_asm_parhi_u40},
     {"ifma_asm_sos_r1", ifma_asm_sos_r1},
     {"ifma_asm_sos_r2", ifma_asm_sos_r2},
+    {"ifma_asm_pipe15_u40", ifma_asm_pipe15_u40},
+    {"ifma_asm_pipe14_u40", ifma_asm_pipe14_u40},
 };
 #define NUM_IFMA_CANDS ((int)(sizeof(IFMA_CANDIDATES) / sizeof(IFMA_CANDIDATES[0])))
 

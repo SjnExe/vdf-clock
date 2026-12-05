@@ -1223,5 +1223,397 @@ ifma_asm_sos_r2:
     jmp .Lsos2_carry_done
 
 
+/* =========================================================================
+ * Kernels 5 & 6: 15-cyc & 14-cyc Software-Pipelined Parallel-Hi CIOS
+ *   Breaks the 19-cycle critical path of ifma_asm_parhi_u40 by moving
+ *   a[i+1]*A (lo into zmm24..28) into the vm latency shadow (cyc 0..4)
+ *   and interleaving h_cur (zmm15..19) + p_next + vpaddq before vm*N.
+ *   pipe14 additionally computes lane-0 t0_next[0] into xmm30 via 1-cyc
+ *   XMM in-lane ops (cyc 11->14), removing the 3-cyc valignq from vm.
+ * ========================================================================= */
+.macro PIPE15_STEP disp_cur, disp_next
+    vpxord %xmm29, %xmm29, %xmm29
+    vpmadd52luq %zmm20, %zmm10, %zmm29
+    vpbroadcastq %xmm29, %zmm29
+
+    vpxord %xmm15, %xmm15, %xmm15
+    vpxord %xmm16, %xmm16, %xmm16
+    vpxord %xmm17, %xmm17, %xmm17
+    vpxord %xmm18, %xmm18, %xmm18
+    vpxord %xmm19, %xmm19, %xmm19
+    vpxord %xmm24, %xmm24, %xmm24
+    vpxord %xmm25, %xmm25, %xmm25
+    vpxord %xmm26, %xmm26, %xmm26
+    vpxord %xmm27, %xmm27, %xmm27
+    vpxord %xmm28, %xmm28, %xmm28
+
+    vpmadd52huq \disp_cur(%rsp){1to8},  %zmm0, %zmm15
+    vpmadd52luq \disp_next(%rsp){1to8}, %zmm0, %zmm24
+    vpmadd52huq \disp_cur(%rsp){1to8},  %zmm1, %zmm16
+    vpmadd52luq \disp_next(%rsp){1to8}, %zmm1, %zmm25
+    vpmadd52huq \disp_cur(%rsp){1to8},  %zmm2, %zmm17
+    vpmadd52luq \disp_next(%rsp){1to8}, %zmm2, %zmm26
+    vpmadd52huq \disp_cur(%rsp){1to8},  %zmm3, %zmm18
+    vpmadd52luq \disp_next(%rsp){1to8}, %zmm3, %zmm27
+    vpmadd52huq \disp_cur(%rsp){1to8},  %zmm4, %zmm19
+    vpmadd52luq \disp_next(%rsp){1to8}, %zmm4, %zmm28
+
+    vpaddq %zmm24, %zmm15, %zmm15
+    vpaddq %zmm25, %zmm16, %zmm16
+    vpaddq %zmm26, %zmm17, %zmm17
+    vpaddq %zmm27, %zmm18, %zmm18
+    vpaddq %zmm28, %zmm19, %zmm19
+
+    vpmadd52luq %zmm5, %zmm29, %zmm10
+    vpmadd52luq %zmm6, %zmm29, %zmm11
+    vpmadd52huq %zmm5, %zmm29, %zmm15
+    vpmadd52huq %zmm6, %zmm29, %zmm16
+    vpmadd52luq %zmm7, %zmm29, %zmm12
+    vpmadd52huq %zmm7, %zmm29, %zmm17
+    vpmadd52luq %zmm8, %zmm29, %zmm13
+    vpmadd52huq %zmm8, %zmm29, %zmm18
+    vpmadd52luq %zmm9, %zmm29, %zmm14
+    vpmadd52huq %zmm9, %zmm29, %zmm19
+
+    vmovq %xmm10, %xmm30
+    vpsrlq $52, %xmm30, %xmm30
+    valignq $1, %zmm10, %zmm11, %zmm10
+    valignq $1, %zmm11, %zmm12, %zmm11
+    valignq $1, %zmm12, %zmm13, %zmm12
+    valignq $1, %zmm13, %zmm14, %zmm13
+    valignq $1, %zmm14, %zmm23, %zmm14
+
+    vpaddq %zmm30, %zmm15, %zmm15
+    vpaddq %zmm15, %zmm10, %zmm10
+    vpaddq %zmm16, %zmm11, %zmm11
+    vpaddq %zmm17, %zmm12, %zmm12
+    vpaddq %zmm18, %zmm13, %zmm13
+    vpaddq %zmm19, %zmm14, %zmm14
+.endm
+
+.macro PIPE14_STEP disp_cur, disp_next, t0_in
+    vpxord %xmm29, %xmm29, %xmm29
+    vpmadd52luq %zmm20, \t0_in, %zmm29
+    vpbroadcastq %xmm29, %zmm29
+
+    vpxord %xmm15, %xmm15, %xmm15
+    vpxord %xmm16, %xmm16, %xmm16
+    vpxord %xmm17, %xmm17, %xmm17
+    vpxord %xmm18, %xmm18, %xmm18
+    vpxord %xmm19, %xmm19, %xmm19
+    vpxord %xmm24, %xmm24, %xmm24
+    vpxord %xmm25, %xmm25, %xmm25
+    vpxord %xmm26, %xmm26, %xmm26
+    vpxord %xmm27, %xmm27, %xmm27
+    vpxord %xmm28, %xmm28, %xmm28
+
+    vpmadd52huq \disp_cur(%rsp){1to8},  %zmm0, %zmm15
+    vpmadd52luq \disp_next(%rsp){1to8}, %zmm0, %zmm24
+    vpmadd52huq \disp_cur(%rsp){1to8},  %zmm1, %zmm16
+    vpmadd52luq \disp_next(%rsp){1to8}, %zmm1, %zmm25
+    vpmadd52huq \disp_cur(%rsp){1to8},  %zmm2, %zmm17
+    vpmadd52luq \disp_next(%rsp){1to8}, %zmm2, %zmm26
+    vpmadd52huq \disp_cur(%rsp){1to8},  %zmm3, %zmm18
+    vpmadd52luq \disp_next(%rsp){1to8}, %zmm3, %zmm27
+    vpmadd52huq \disp_cur(%rsp){1to8},  %zmm4, %zmm19
+    vpmadd52luq \disp_next(%rsp){1to8}, %zmm4, %zmm28
+
+    vpaddq %zmm24, %zmm15, %zmm15
+    vpaddq %zmm25, %zmm16, %zmm16
+    vpaddq %zmm26, %zmm17, %zmm17
+    vpaddq %zmm27, %zmm18, %zmm18
+    vpaddq %zmm28, %zmm19, %zmm19
+
+    vpmadd52luq %zmm5, %zmm29, %zmm10
+    vpmadd52huq %zmm5, %zmm29, %zmm15
+    vpmadd52luq %zmm6, %zmm29, %zmm11
+    vpmadd52huq %zmm6, %zmm29, %zmm16
+    vpmadd52luq %zmm7, %zmm29, %zmm12
+    vpmadd52huq %zmm7, %zmm29, %zmm17
+    vpmadd52luq %zmm8, %zmm29, %zmm13
+    vpmadd52huq %zmm8, %zmm29, %zmm18
+    vpmadd52luq %zmm9, %zmm29, %zmm14
+    vpmadd52huq %zmm9, %zmm29, %zmm19
+
+    vpshufd $0x4e, %xmm10, %xmm30
+    vpsrlq $52, %xmm10, %xmm31
+    vpaddq %xmm31, %xmm30, %xmm30
+    vmovq %xmm31, %xmm31
+    vpaddq %xmm15, %xmm30, %xmm30
+    vpaddq %zmm31, %zmm15, %zmm15
+
+    valignq $1, %zmm10, %zmm11, %zmm10
+    valignq $1, %zmm11, %zmm12, %zmm11
+    valignq $1, %zmm12, %zmm13, %zmm12
+    valignq $1, %zmm13, %zmm14, %zmm13
+    valignq $1, %zmm14, %zmm23, %zmm14
+
+    vpaddq %zmm15, %zmm10, %zmm10
+    vpaddq %zmm16, %zmm11, %zmm11
+    vpaddq %zmm17, %zmm12, %zmm12
+    vpaddq %zmm18, %zmm13, %zmm13
+    vpaddq %zmm19, %zmm14, %zmm14
+.endm
+
+.macro PIPE_FINAL t0_in
+    vpxord %xmm29, %xmm29, %xmm29
+    vpmadd52luq %zmm20, \t0_in, %zmm29
+    vpbroadcastq %xmm29, %zmm29
+
+    vpxord %xmm15, %xmm15, %xmm15
+    vpxord %xmm16, %xmm16, %xmm16
+    vpxord %xmm17, %xmm17, %xmm17
+    vpxord %xmm18, %xmm18, %xmm18
+    vpxord %xmm19, %xmm19, %xmm19
+
+    vpmadd52huq 312(%rsp){1to8}, %zmm0, %zmm15
+    vpmadd52huq 312(%rsp){1to8}, %zmm1, %zmm16
+    vpmadd52huq 312(%rsp){1to8}, %zmm2, %zmm17
+    vpmadd52huq 312(%rsp){1to8}, %zmm3, %zmm18
+    vpmadd52huq 312(%rsp){1to8}, %zmm4, %zmm19
+
+    vpmadd52luq %zmm5, %zmm29, %zmm10
+    vpmadd52luq %zmm6, %zmm29, %zmm11
+    vpmadd52huq %zmm5, %zmm29, %zmm15
+    vpmadd52huq %zmm6, %zmm29, %zmm16
+    vpmadd52luq %zmm7, %zmm29, %zmm12
+    vpmadd52huq %zmm7, %zmm29, %zmm17
+    vpmadd52luq %zmm8, %zmm29, %zmm13
+    vpmadd52huq %zmm8, %zmm29, %zmm18
+    vpmadd52luq %zmm9, %zmm29, %zmm14
+    vpmadd52huq %zmm9, %zmm29, %zmm19
+
+    vmovq %xmm10, %xmm30
+    vpsrlq $52, %xmm30, %xmm30
+    valignq $1, %zmm10, %zmm11, %zmm10
+    valignq $1, %zmm11, %zmm12, %zmm11
+    valignq $1, %zmm12, %zmm13, %zmm12
+    valignq $1, %zmm13, %zmm14, %zmm13
+    valignq $1, %zmm14, %zmm23, %zmm14
+
+    vpaddq %zmm30, %zmm15, %zmm15
+    vpaddq %zmm15, %zmm10, %zmm10
+    vpaddq %zmm16, %zmm11, %zmm11
+    vpaddq %zmm17, %zmm12, %zmm12
+    vpaddq %zmm18, %zmm13, %zmm13
+    vpaddq %zmm19, %zmm14, %zmm14
+.endm
+
+.macro PIPE15_BLK8 base
+    PIPE15_STEP (\base + 0),  (\base + 8)
+    PIPE15_STEP (\base + 8),  (\base + 16)
+    PIPE15_STEP (\base + 16), (\base + 24)
+    PIPE15_STEP (\base + 24), (\base + 32)
+    PIPE15_STEP (\base + 32), (\base + 40)
+    PIPE15_STEP (\base + 40), (\base + 48)
+    PIPE15_STEP (\base + 48), (\base + 56)
+    PIPE15_STEP (\base + 56), (\base + 64)
+.endm
+
+.macro PIPE14_BLK8 base, first=0
+.if \first
+    PIPE14_STEP (\base + 0),  (\base + 8),  %zmm10
+.else
+    PIPE14_STEP (\base + 0),  (\base + 8),  %zmm30
+.endif
+    PIPE14_STEP (\base + 8),  (\base + 16), %zmm30
+    PIPE14_STEP (\base + 16), (\base + 24), %zmm30
+    PIPE14_STEP (\base + 24), (\base + 32), %zmm30
+    PIPE14_STEP (\base + 32), (\base + 40), %zmm30
+    PIPE14_STEP (\base + 40), (\base + 48), %zmm30
+    PIPE14_STEP (\base + 48), (\base + 56), %zmm30
+    PIPE14_STEP (\base + 56), (\base + 64), %zmm30
+.endm
+
+.globl ifma_asm_pipe15_u40
+.type ifma_asm_pipe15_u40, @function
+.p2align 6
+ifma_asm_pipe15_u40:
+    testq %rcx, %rcx
+    jz .Lpipe15_ret
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-64, %rsp
+    subq $320, %rsp
+
+    vmovdqa64 0(%rsi), %zmm5
+    vmovdqa64 64(%rsi), %zmm6
+    vmovdqa64 128(%rsi), %zmm7
+    vmovdqa64 192(%rsi), %zmm8
+    vmovdqa64 256(%rsi), %zmm9
+
+    vmovdqa64 0(%rdi), %zmm0
+    vmovdqa64 64(%rdi), %zmm1
+    vmovdqa64 128(%rdi), %zmm2
+    vmovdqa64 192(%rdi), %zmm3
+    vmovdqa64 256(%rdi), %zmm4
+
+    vpbroadcastq %rdx, %zmm20
+    movabsq $0x000fffffffffffff, %rax
+    vpbroadcastq %rax, %zmm21
+    notq %rax
+    vpbroadcastq %rax, %zmm22
+    vpxord %xmm23, %xmm23, %xmm23
+
+    vmovdqa64 %zmm0, 0(%rsp)
+    vmovdqa64 %zmm1, 64(%rsp)
+    vmovdqa64 %zmm2, 128(%rsp)
+    vmovdqa64 %zmm3, 192(%rsp)
+    vmovdqa64 %zmm4, 256(%rsp)
+
+.p2align 6
+.Lpipe15_loop:
+    vpbroadcastq %xmm0, %zmm31
+    vpxord %xmm10, %xmm10, %xmm10
+    vpxord %xmm11, %xmm11, %xmm11
+    vpxord %xmm12, %xmm12, %xmm12
+    vpxord %xmm13, %xmm13, %xmm13
+    vpxord %xmm14, %xmm14, %xmm14
+    vpmadd52luq %zmm31, %zmm0, %zmm10
+    vpmadd52luq %zmm31, %zmm1, %zmm11
+    vpmadd52luq %zmm31, %zmm2, %zmm12
+    vpmadd52luq %zmm31, %zmm3, %zmm13
+    vpmadd52luq %zmm31, %zmm4, %zmm14
+
+    PIPE15_BLK8 0
+    PIPE15_BLK8 64
+    PIPE15_BLK8 128
+    PIPE15_BLK8 192
+    PIPE15_STEP 256, 264
+    PIPE15_STEP 264, 272
+    PIPE15_STEP 272, 280
+    PIPE15_STEP 280, 288
+    PIPE15_STEP 288, 296
+    PIPE15_STEP 296, 304
+    PIPE15_STEP 304, 312
+    PIPE_FINAL  %zmm10
+
+    CARRY_NORM_ASM .Lpipe15_carry_slow
+.Lpipe15_carry_done:
+    vmovdqa64 %zmm10, %zmm0
+    vmovdqa64 %zmm11, %zmm1
+    vmovdqa64 %zmm12, %zmm2
+    vmovdqa64 %zmm13, %zmm3
+    vmovdqa64 %zmm14, %zmm4
+    vmovdqa64 %zmm10, 0(%rsp)
+    vmovdqa64 %zmm11, 64(%rsp)
+    vmovdqa64 %zmm12, 128(%rsp)
+    vmovdqa64 %zmm13, 192(%rsp)
+    vmovdqa64 %zmm14, 256(%rsp)
+    decq %rcx
+    jnz .Lpipe15_loop
+
+    vmovdqa64 %zmm0, 0(%rdi)
+    vmovdqa64 %zmm1, 64(%rdi)
+    vmovdqa64 %zmm2, 128(%rdi)
+    vmovdqa64 %zmm3, 192(%rdi)
+    vmovdqa64 %zmm4, 256(%rdi)
+
+    movq %rbp, %rsp
+    popq %rbp
+    vzeroupper
+.Lpipe15_ret:
+    ret
+
+.Lpipe15_carry_slow:
+    CARRY_NORM_SLOW .Lpipe15_carry_loop
+    jmp .Lpipe15_carry_done
+
+
+.globl ifma_asm_pipe14_u40
+.type ifma_asm_pipe14_u40, @function
+.p2align 6
+ifma_asm_pipe14_u40:
+    testq %rcx, %rcx
+    jz .Lpipe14_ret
+    pushq %rbp
+    movq %rsp, %rbp
+    andq $-64, %rsp
+    subq $320, %rsp
+
+    vmovdqa64 0(%rsi), %zmm5
+    vmovdqa64 64(%rsi), %zmm6
+    vmovdqa64 128(%rsi), %zmm7
+    vmovdqa64 192(%rsi), %zmm8
+    vmovdqa64 256(%rsi), %zmm9
+
+    vmovdqa64 0(%rdi), %zmm0
+    vmovdqa64 64(%rdi), %zmm1
+    vmovdqa64 128(%rdi), %zmm2
+    vmovdqa64 192(%rdi), %zmm3
+    vmovdqa64 256(%rdi), %zmm4
+
+    vpbroadcastq %rdx, %zmm20
+    movabsq $0x000fffffffffffff, %rax
+    vpbroadcastq %rax, %zmm21
+    notq %rax
+    vpbroadcastq %rax, %zmm22
+    vpxord %xmm23, %xmm23, %xmm23
+
+    vmovdqa64 %zmm0, 0(%rsp)
+    vmovdqa64 %zmm1, 64(%rsp)
+    vmovdqa64 %zmm2, 128(%rsp)
+    vmovdqa64 %zmm3, 192(%rsp)
+    vmovdqa64 %zmm4, 256(%rsp)
+
+.p2align 6
+.Lpipe14_loop:
+    vpbroadcastq %xmm0, %zmm31
+    vpxord %xmm10, %xmm10, %xmm10
+    vpxord %xmm11, %xmm11, %xmm11
+    vpxord %xmm12, %xmm12, %xmm12
+    vpxord %xmm13, %xmm13, %xmm13
+    vpxord %xmm14, %xmm14, %xmm14
+    vpmadd52luq %zmm31, %zmm0, %zmm10
+    vpmadd52luq %zmm31, %zmm1, %zmm11
+    vpmadd52luq %zmm31, %zmm2, %zmm12
+    vpmadd52luq %zmm31, %zmm3, %zmm13
+    vpmadd52luq %zmm31, %zmm4, %zmm14
+
+    PIPE14_BLK8 0, 1
+    PIPE14_BLK8 64
+    PIPE14_BLK8 128
+    PIPE14_BLK8 192
+    PIPE14_STEP 256, 264, %zmm30
+    PIPE14_STEP 264, 272, %zmm30
+    PIPE14_STEP 272, 280, %zmm30
+    PIPE14_STEP 280, 288, %zmm30
+    PIPE14_STEP 288, 296, %zmm30
+    PIPE14_STEP 296, 304, %zmm30
+    PIPE14_STEP 304, 312, %zmm30
+    PIPE_FINAL  %zmm30
+
+    CARRY_NORM_ASM .Lpipe14_carry_slow
+.Lpipe14_carry_done:
+    vmovdqa64 %zmm10, %zmm0
+    vmovdqa64 %zmm11, %zmm1
+    vmovdqa64 %zmm12, %zmm2
+    vmovdqa64 %zmm13, %zmm3
+    vmovdqa64 %zmm14, %zmm4
+    vmovdqa64 %zmm10, 0(%rsp)
+    vmovdqa64 %zmm11, 64(%rsp)
+    vmovdqa64 %zmm12, 128(%rsp)
+    vmovdqa64 %zmm13, 192(%rsp)
+    vmovdqa64 %zmm14, 256(%rsp)
+    decq %rcx
+    jnz .Lpipe14_loop
+
+    vmovdqa64 %zmm0, 0(%rdi)
+    vmovdqa64 %zmm1, 64(%rdi)
+    vmovdqa64 %zmm2, 128(%rdi)
+    vmovdqa64 %zmm3, 192(%rdi)
+    vmovdqa64 %zmm4, 256(%rdi)
+
+    movq %rbp, %rsp
+    popq %rbp
+    vzeroupper
+.Lpipe14_ret:
+    ret
+
+.Lpipe14_carry_slow:
+    CARRY_NORM_SLOW .Lpipe14_carry_loop
+    jmp .Lpipe14_carry_done
+
+
 #endif
 .section .note.GNU-stack,"",@progbits

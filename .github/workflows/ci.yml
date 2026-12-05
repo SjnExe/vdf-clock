@@ -15,66 +15,122 @@ jobs:
       matrix:
         os: [ubuntu-26.04, ubuntu-24.04]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 12
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install OpenSSL headers and compile GCC + Clang
+      - name: Install OpenSSL headers and compile GCC + Clang variants
         run: |
           if [ ! -f /usr/include/openssl/bn.h ]; then
             sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
           fi
           gcc -O3 -Wall -Wextra -Werror -march=native -flto -falign-functions=64 -falign-loops=64 -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
+          gcc -O3 -Wall -Wextra -Werror -march=native -mtune=znver5 -flto -falign-functions=64 -falign-loops=64 -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_gcc_z5" || true
           clang -O3 -Wall -Wextra -Werror -march=native -flto -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_clang"
+          clang -O3 -Wall -Wextra -Werror -march=native -mprefer-vector-width=512 -flto -pthread vdf.c ifma_asm.S -lcrypto -o "$RUNNER_TEMP/vdf_clang_512"
 
       - name: Verify existing chain state
         run: |
           "$RUNNER_TEMP/vdf_gcc" verify
           "$RUNNER_TEMP/vdf_clang" verify
 
-      - name: Auto-select compiler & kernel and run 60s OS-isolated E2E step + verify
+      - name: Auto-select, benchmark new kernels / OS isolation / bg=1 vs bg=2 & E2E verify
         run: |
+          set -o pipefail
           CPU_MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
-          echo "CPU: $CPU_MODEL"
-          OUT_GCC=$("$RUNNER_TEMP/vdf_gcc" bench)
-          OUT_CLANG=$("$RUNNER_TEMP/vdf_clang" bench)
-          echo "$OUT_GCC"
-          echo "$OUT_CLANG"
+          HAS_IFMA=$(grep -m1 -o 'avx512ifma' /proc/cpuinfo || true)
+          echo "CPU: $CPU_MODEL | IFMA: ${HAS_IFMA:-no} | gcc: $(gcc --version | head -n1) | clang: $(clang --version | head -n1) | kernel: $(uname -r)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          GCC_K=$(echo "$OUT_GCC" | sed -n 's/.*BEST_KERNEL=\([^ ]*\).*/\1/p')
-          GCC_MS=$(echo "$OUT_GCC" | sed -n 's/.*BEST_MS=\([0-9.]*\).*/\1/p')
-          CLANG_K=$(echo "$OUT_CLANG" | sed -n 's/.*BEST_KERNEL=\([^ ]*\).*/\1/p')
-          CLANG_MS=$(echo "$OUT_CLANG" | sed -n 's/.*BEST_MS=\([0-9.]*\).*/\1/p')
-          USE_CLANG=$(awk -v g="${GCC_MS:-0}" -v c="${CLANG_MS:-0}" 'BEGIN { print (c > g) ? 1 : 0 }')
-          if [ "$USE_CLANG" -eq 1 ]; then
-            BEST_BIN="$RUNNER_TEMP/vdf_clang"; BEST_K="$CLANG_K"; BEST_COMP="clang"; BEST_MS="$CLANG_MS"
-          else
-            BEST_BIN="$RUNNER_TEMP/vdf_gcc"; BEST_K="$GCC_K"; BEST_COMP="gcc"; BEST_MS="$GCC_MS"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "[GCC -march=native]" | tee -a "$GITHUB_STEP_SUMMARY"
+          OUT_GCC=$("$RUNNER_TEMP/vdf_gcc" bench | tee -a "$GITHUB_STEP_SUMMARY")
+          if [ -x "$RUNNER_TEMP/vdf_gcc_z5" ]; then
+            echo "[GCC -mtune=znver5]" | tee -a "$GITHUB_STEP_SUMMARY"
+            OUT_GCCZ5=$("$RUNNER_TEMP/vdf_gcc_z5" bench | tee -a "$GITHUB_STEP_SUMMARY")
           fi
+          echo "[Clang -march=native]" | tee -a "$GITHUB_STEP_SUMMARY"
+          OUT_CLANG=$("$RUNNER_TEMP/vdf_clang" bench | tee -a "$GITHUB_STEP_SUMMARY")
+          echo "[Clang -mprefer-vector-width=512]" | tee -a "$GITHUB_STEP_SUMMARY"
+          OUT_CLANG512=$("$RUNNER_TEMP/vdf_clang_512" bench | tee -a "$GITHUB_STEP_SUMMARY")
+
+          BEST_BIN="$RUNNER_TEMP/vdf_gcc"; BEST_COMP="gcc"; BEST_K=""; BEST_MS="0"
+          for pair in "gcc:$RUNNER_TEMP/vdf_gcc:$OUT_GCC" "gcc_znver5:$RUNNER_TEMP/vdf_gcc_z5:$OUT_GCCZ5" "clang:$RUNNER_TEMP/vdf_clang:$OUT_CLANG" "clang_512:$RUNNER_TEMP/vdf_clang_512:$OUT_CLANG512"; do
+            COMP="${pair%%:*}"; REST="${pair#*:}"; BIN="${REST%%:*}"; OUT="${REST#*:}"
+            K=$(echo "$OUT" | sed -n 's/.*BEST_KERNEL=\([^ ]*\).*/\1/p')
+            MS=$(echo "$OUT" | sed -n 's/.*BEST_MS=\([0-9.]*\).*/\1/p')
+            BETTER=$(awk -v m="${MS:-0}" -v b="${BEST_MS:-0}" 'BEGIN { print (m > b) ? 1 : 0 }')
+            if [ "$BETTER" -eq 1 ]; then
+              BEST_BIN="$BIN"; BEST_COMP="$COMP"; BEST_K="$K"; BEST_MS="$MS"
+            fi
+          done
           echo "Selected: $BEST_COMP / $BEST_K ($BEST_MS M/s)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          WORK="$RUNNER_TEMP/e2e_work"
-          mkdir -p "$WORK"
-          cp genesis.json state.json epoch.bin "$WORK/"
-          pushd "$WORK" >/dev/null
+          if [ -n "$HAS_IFMA" ]; then
+            "$BEST_BIN" bench-prover 16384 | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
 
           ALL_CPUS="0-$(( $(nproc) - 1 ))"
           SIB=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list 2>/dev/null || echo "0")
           OTHER_CPUS=$(python3 -c "import sys,os; sib=set(); [sib.update(range(int(p.split('-')[0]),int(p.split('-')[1])+1) if '-' in p else [int(p)]) for p in sys.argv[1].replace(',',' ').split() if p]; print(' '.join(str(c) for c in range(os.cpu_count() or 4) if c not in sib) or '1')" "$SIB" 2>/dev/null || echo "1")
+          OTHER_COMMA=$(echo "$OTHER_CPUS" | tr ' ' ',')
+          OTHER_MASK=$(python3 -c "import sys; m=sum(1<<int(c) for c in sys.argv[1].split()); print(f'{m:x}')" "$OTHER_CPUS" 2>/dev/null || echo "c")
+
+          sudo systemctl stop snapd.service irqbalance.service containerd.service docker.service 2>/dev/null || true
           sudo systemctl set-property --runtime user.slice AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
           sudo systemctl set-property --runtime system.slice AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
           sudo systemctl set-property --runtime init.scope AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true
 
+          if [ -n "$HAS_IFMA" ]; then
+            echo "--- [A] FIFO default rt_runtime (950ms/s) + bg=2 (22s, sub=7s) ---" | tee -a "$GITHUB_STEP_SUMMARY"
+            WORK_A="$RUNNER_TEMP/w_a"; mkdir -p "$WORK_A"; cp genesis.json state.json epoch.bin "$WORK_A/"
+            sudo systemd-run --quiet --wait --pipe --collect --working-directory="$WORK_A" \
+              -p Slice=vdf.slice -p AllowedCPUs="$ALL_CPUS" \
+              -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=50 \
+              -E VDF_SUB_EPOCH_SEC=7 -E VDF_BG_THREADS=2 \
+              "$BEST_BIN" step 22 "$BEST_K" | tee -a "$GITHUB_STEP_SUMMARY"
+
+            echo "--- [B] Deep ISO (rt_runtime=-1, IRQ+WQ+swapoff+setarch) + Nice -20 + bg=2 ---" | tee -a "$GITHUB_STEP_SUMMARY"
+            sudo swapoff -a 2>/dev/null || true
+            sudo sysctl -qw kernel.sched_rt_runtime_us=-1 kernel.numa_balancing=0 vm.stat_interval=60 2>/dev/null || true
+            echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null 2>&1 || true
+            for wq in /sys/devices/virtual/workqueue/cpumask /sys/bus/workqueue/devices/*/cpumask; do
+              echo "$OTHER_MASK" | sudo tee "$wq" >/dev/null 2>&1 || true
+            done
+            for irq in /proc/irq/[0-9]*/smp_affinity_list; do
+              echo "$OTHER_COMMA" | sudo tee "$irq" >/dev/null 2>&1 || true
+            done
+            WORK_N="$RUNNER_TEMP/w_n"; mkdir -p "$WORK_N"; cp genesis.json state.json epoch.bin "$WORK_N/"
+            sudo systemd-run --quiet --wait --pipe --collect --working-directory="$WORK_N" \
+              -p Slice=vdf.slice -p AllowedCPUs="$ALL_CPUS" -p Nice=-20 \
+              -E VDF_SUB_EPOCH_SEC=7 -E VDF_BG_THREADS=2 \
+              setarch x86_64 -R "$BEST_BIN" step 22 "$BEST_K" | tee -a "$GITHUB_STEP_SUMMARY"
+
+            echo "--- [C] Deep ISO + FIFO 50 + bg=1 (single Core-1 thread) ---" | tee -a "$GITHUB_STEP_SUMMARY"
+            WORK_C="$RUNNER_TEMP/w_c"; mkdir -p "$WORK_C"; cp genesis.json state.json epoch.bin "$WORK_C/"
+            sudo systemd-run --quiet --wait --pipe --collect --working-directory="$WORK_C" \
+              -p Slice=vdf.slice -p AllowedCPUs="$ALL_CPUS" \
+              -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=50 \
+              -E VDF_SUB_EPOCH_SEC=7 -E VDF_BG_THREADS=1 \
+              setarch x86_64 -R "$BEST_BIN" step 22 "$BEST_K" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            sudo swapoff -a 2>/dev/null || true
+            sudo sysctl -qw kernel.sched_rt_runtime_us=-1 kernel.numa_balancing=0 vm.stat_interval=60 2>/dev/null || true
+          fi
+
+          echo "--- [E2E Final] Deep ISO + FIFO 50 + bg=2 (30s, sub=10s) + verify ---" | tee -a "$GITHUB_STEP_SUMMARY"
+          WORK="$RUNNER_TEMP/e2e_work"; mkdir -p "$WORK"; cp genesis.json state.json epoch.bin "$WORK/"
+          pushd "$WORK" >/dev/null
           sudo systemd-run --quiet --wait --pipe --collect --working-directory="$WORK" \
             -p Slice=vdf.slice -p AllowedCPUs="$ALL_CPUS" \
             -p CPUSchedulingPolicy=fifo -p CPUSchedulingPriority=50 \
-            -E VDF_SUB_EPOCH_SEC=15 \
-            "$BEST_BIN" step 60 "$BEST_K" | tee -a "$GITHUB_STEP_SUMMARY"
+            -E VDF_SUB_EPOCH_SEC=10 -E VDF_BG_THREADS=2 \
+            setarch x86_64 -R "$BEST_BIN" step 30 "$BEST_K" | tee -a "$GITHUB_STEP_SUMMARY"
 
           sudo systemctl set-property --runtime user.slice AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
           sudo systemctl set-property --runtime system.slice AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
           sudo systemctl set-property --runtime init.scope AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
 
           "$BEST_BIN" verify | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
           popd >/dev/null

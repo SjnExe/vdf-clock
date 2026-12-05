@@ -464,6 +464,176 @@ static void ifma_cios_evex_1to8(uint64_t a[48], const uint64_t N[48], uint64_t i
 }
 
 /* =========================================================================
+ * Kernel 6: Unroll-8 EVEX {1to8} (eliminates 35/40 branches + base+disp8)
+ * ========================================================================= */
+#define EVEX_1TO8_STEP(disp) do { \
+    __asm__ ( \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a0], %[t0]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a1], %[t1]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a2], %[t2]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a3], %[t3]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a4], %[t4]\n\t" \
+        : [t0] "+v"(t0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4) \
+        : [amem] "r"(ap), "m"(*(const uint64_t (*)[8])ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4) \
+    ); \
+    __m512i vm = _mm512_madd52lo_epu64(zero, t0, vinv); \
+    vm = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vm)); \
+    t0 = _mm512_madd52lo_epu64(t0, vm, n0); \
+    __m512i vc = _mm512_maskz_srli_epi64(0x01, t0, 52); \
+    t1 = _mm512_madd52lo_epu64(t1, vm, n1); \
+    t2 = _mm512_madd52lo_epu64(t2, vm, n2); \
+    t3 = _mm512_madd52lo_epu64(t3, vm, n3); \
+    t4 = _mm512_madd52lo_epu64(t4, vm, n4); \
+    t0 = _mm512_alignr_epi64(t1, t0, 1); \
+    t0 = _mm512_add_epi64(t0, vc); \
+    t1 = _mm512_alignr_epi64(t2, t1, 1); \
+    t2 = _mm512_alignr_epi64(t3, t2, 1); \
+    t3 = _mm512_alignr_epi64(t4, t3, 1); \
+    t4 = _mm512_alignr_epi64(zero, t4, 1); \
+    __asm__ ( \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a0], %[t0]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a1], %[t1]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a2], %[t2]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a3], %[t3]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a4], %[t4]\n\t" \
+        : [t0] "+v"(t0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4) \
+        : [amem] "r"(ap), "m"(*(const uint64_t (*)[8])ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4) \
+    ); \
+    t0 = _mm512_madd52hi_epu64(t0, vm, n0); \
+    t1 = _mm512_madd52hi_epu64(t1, vm, n1); \
+    t2 = _mm512_madd52hi_epu64(t2, vm, n2); \
+    t3 = _mm512_madd52hi_epu64(t3, vm, n3); \
+    t4 = _mm512_madd52hi_epu64(t4, vm, n4); \
+} while (0)
+
+__attribute__((noinline, target("avx512f,avx512ifma,avx512vl")))
+static void ifma_cios_evex_u8(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
+    __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
+    __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
+    __m512i n4 = _mm512_load_si512(N + 32);
+    __m512i a0 = _mm512_load_si512(a + 0), a1 = _mm512_load_si512(a + 8);
+    __m512i a2 = _mm512_load_si512(a + 16), a3 = _mm512_load_si512(a + 24);
+    __m512i a4 = _mm512_load_si512(a + 32);
+    __m512i vinv = _mm512_set1_epi64((long long)inv52);
+    __m512i vmask52 = _mm512_set1_epi64((long long)MASK52);
+    __m512i vnot52 = _mm512_set1_epi64((long long)~MASK52);
+    __m512i zero = _mm512_setzero_si512();
+    uint64_t amem[40] __attribute__((aligned(64)));
+    _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
+    _mm512_store_si512(amem + 16, a2); _mm512_store_si512(amem + 24, a3);
+    _mm512_store_si512(amem + 32, a4);
+
+    for (uint64_t s = 0; s < steps; s++) {
+        __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
+        for (int i = 0; i < 40; i += 8) {
+            const uint64_t *ap = &amem[i];
+            __asm__ volatile("" : : "m"(*(const uint64_t (*)[40])amem));
+            EVEX_1TO8_STEP(0);
+            EVEX_1TO8_STEP(8);
+            EVEX_1TO8_STEP(16);
+            EVEX_1TO8_STEP(24);
+            EVEX_1TO8_STEP(32);
+            EVEX_1TO8_STEP(40);
+            EVEX_1TO8_STEP(48);
+            EVEX_1TO8_STEP(56);
+        }
+        CARRY_NORM_FAST();
+        a0 = t0; a1 = t1; a2 = t2; a3 = t3; a4 = t4;
+        _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
+        _mm512_store_si512(amem + 16, a2); _mm512_store_si512(amem + 24, a3);
+        _mm512_store_si512(amem + 32, a4);
+    }
+    _mm512_store_si512(a + 0, a0); _mm512_store_si512(a + 8, a1);
+    _mm512_store_si512(a + 16, a2); _mm512_store_si512(a + 24, a3);
+    _mm512_store_si512(a + 32, a4);
+}
+
+/* =========================================================================
+ * Kernel 7: Unroll-8 EVEX {1to8} + Parallel s0 Scheduling (Zero Spills!)
+ * ========================================================================= */
+#define EVEX_1TO8_PIPE_STEP(disp) do { \
+    __asm__ ( \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a0], %[t0]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a1], %[t1]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a2], %[t2]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a3], %[t3]\n\t" \
+        "vpmadd52luq " #disp "(%[amem])%{1to8%}, %[a4], %[t4]\n\t" \
+        : [t0] "+v"(t0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4) \
+        : [amem] "r"(ap), "m"(*(const uint64_t (*)[8])ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4) \
+    ); \
+    __m512i vm = _mm512_madd52lo_epu64(zero, t0, vinv); \
+    vm = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vm)); \
+    t0 = _mm512_madd52lo_epu64(t0, vm, n0); \
+    __m512i vc = _mm512_maskz_srli_epi64(0x01, t0, 52); \
+    t1 = _mm512_madd52lo_epu64(t1, vm, n1); \
+    t2 = _mm512_madd52lo_epu64(t2, vm, n2); \
+    t3 = _mm512_madd52lo_epu64(t3, vm, n3); \
+    t4 = _mm512_madd52lo_epu64(t4, vm, n4); \
+    __m512i s0 = _mm512_alignr_epi64(t1, t0, 1); \
+    t1 = _mm512_alignr_epi64(t2, t1, 1); \
+    t2 = _mm512_alignr_epi64(t3, t2, 1); \
+    t3 = _mm512_alignr_epi64(t4, t3, 1); \
+    t4 = _mm512_alignr_epi64(zero, t4, 1); \
+    __asm__ ( \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a0], %[s0]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a1], %[t1]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a2], %[t2]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a3], %[t3]\n\t" \
+        "vpmadd52huq " #disp "(%[amem])%{1to8%}, %[a4], %[t4]\n\t" \
+        : [s0] "+v"(s0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4) \
+        : [amem] "r"(ap), "m"(*(const uint64_t (*)[8])ap), [a0] "v"(a0), [a1] "v"(a1), [a2] "v"(a2), [a3] "v"(a3), [a4] "v"(a4) \
+    ); \
+    s0 = _mm512_madd52hi_epu64(s0, vm, n0); \
+    t1 = _mm512_madd52hi_epu64(t1, vm, n1); \
+    t2 = _mm512_madd52hi_epu64(t2, vm, n2); \
+    t3 = _mm512_madd52hi_epu64(t3, vm, n3); \
+    t4 = _mm512_madd52hi_epu64(t4, vm, n4); \
+    t0 = _mm512_add_epi64(s0, vc); \
+} while (0)
+
+__attribute__((noinline, target("avx512f,avx512ifma,avx512vl")))
+static void ifma_cios_evex_u8_pipe(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
+    __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
+    __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
+    __m512i n4 = _mm512_load_si512(N + 32);
+    __m512i a0 = _mm512_load_si512(a + 0), a1 = _mm512_load_si512(a + 8);
+    __m512i a2 = _mm512_load_si512(a + 16), a3 = _mm512_load_si512(a + 24);
+    __m512i a4 = _mm512_load_si512(a + 32);
+    __m512i vinv = _mm512_set1_epi64((long long)inv52);
+    __m512i vmask52 = _mm512_set1_epi64((long long)MASK52);
+    __m512i vnot52 = _mm512_set1_epi64((long long)~MASK52);
+    __m512i zero = _mm512_setzero_si512();
+    uint64_t amem[40] __attribute__((aligned(64)));
+    _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
+    _mm512_store_si512(amem + 16, a2); _mm512_store_si512(amem + 24, a3);
+    _mm512_store_si512(amem + 32, a4);
+
+    for (uint64_t s = 0; s < steps; s++) {
+        __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
+        for (int i = 0; i < 40; i += 8) {
+            const uint64_t *ap = &amem[i];
+            __asm__ volatile("" : : "m"(*(const uint64_t (*)[40])amem));
+            EVEX_1TO8_PIPE_STEP(0);
+            EVEX_1TO8_PIPE_STEP(8);
+            EVEX_1TO8_PIPE_STEP(16);
+            EVEX_1TO8_PIPE_STEP(24);
+            EVEX_1TO8_PIPE_STEP(32);
+            EVEX_1TO8_PIPE_STEP(40);
+            EVEX_1TO8_PIPE_STEP(48);
+            EVEX_1TO8_PIPE_STEP(56);
+        }
+        CARRY_NORM_FAST();
+        a0 = t0; a1 = t1; a2 = t2; a3 = t3; a4 = t4;
+        _mm512_store_si512(amem + 0, a0); _mm512_store_si512(amem + 8, a1);
+        _mm512_store_si512(amem + 16, a2); _mm512_store_si512(amem + 24, a3);
+        _mm512_store_si512(amem + 32, a4);
+    }
+    _mm512_store_si512(a + 0, a0); _mm512_store_si512(a + 8, a1);
+    _mm512_store_si512(a + 16, a2); _mm512_store_si512(a + 24, a3);
+    _mm512_store_si512(a + 32, a4);
+}
+
+/* =========================================================================
  * General IFMA Multiplication (for 4-core & HT-safe Pippenger prover)
  * ========================================================================= */
 __attribute__((target("avx512f,avx512ifma,avx512vl")))
@@ -627,6 +797,8 @@ int main(int argc, char **argv) {
     BENCH_KERNEL("ifma_cios_mem_bcast", ifma_cios_mem_bcast);
     BENCH_KERNEL("ifma_cios_mem_pair", ifma_cios_mem_pair);
     BENCH_KERNEL("ifma_cios_evex_1to8", ifma_cios_evex_1to8);
+    BENCH_KERNEL("ifma_cios_evex_u8", ifma_cios_evex_u8);
+    BENCH_KERNEL("ifma_cios_evex_u8_pipe", ifma_cios_evex_u8_pipe);
 
     /* HT-Safe Rolling Concurrent Prover Benchmark */
     int non_sibs[256], n_non_sib = 0, sib0 = -1;

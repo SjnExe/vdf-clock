@@ -87,7 +87,7 @@ jobs:
           if [ ! -f /usr/include/openssl/bn.h ]; then
             sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
           fi
-          gcc -O3 -march=native -flto -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
+          gcc -O3 -march=native -flto -falign-functions=64 -falign-loops=64 -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
           clang -O3 -march=native -flto -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_clang"
 
       - name: Initialize genesis if missing
@@ -136,11 +136,11 @@ jobs:
           echo "kernel=$BEST_K" >> "$GITHUB_OUTPUT"
           echo "rate=$BEST_MS" >> "$GITHUB_OUTPUT"
 
-          # Re-roll slow silicon (< 2.50 M/s, e.g. Xeon 8573C) on attempt < 3 to land on EPYC 9V45/9V74 or Xeon 6975P-C
-          IS_SLOW=$(awk -v r="${BEST_MS:-0}" 'BEGIN { print (r < 2.50) ? 1 : 0 }')
+          # Attempt 1: hunt top-tier silicon (>= 2.95 M/s, e.g. EPYC 9V45 / fast 9V74); Attempt 2: accept >= 2.55 M/s; Attempt >= 3: always proceed
+          IS_SLOW=$(awk -v r="${BEST_MS:-0}" -v a="${ATTEMPT:-1}" 'BEGIN { print ((a == 1 && r < 2.95) || (a == 2 && r < 2.55)) ? 1 : 0 }')
           if [ "$IS_SLOW" -eq 1 ] && [ "$ATTEMPT" -lt 3 ]; then
             NEXT_ATTEMPT=$((ATTEMPT + 1))
-            echo "Slow silicon (${BEST_MS} M/s < 2.50 M/s); re-triggering attempt $NEXT_ATTEMPT..."
+            echo "Sub-optimal silicon (${BEST_MS} M/s on attempt $ATTEMPT); re-triggering attempt $NEXT_ATTEMPT..."
             if gh workflow run vdf.yml -R "${{ github.repository }}" -f attempt="$NEXT_ATTEMPT"; then
               echo "reroll=true" >> "$GITHUB_OUTPUT"
             else

@@ -1,0 +1,81 @@
+name: Benchmark Previous vs Current VDF
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      budget_seconds:
+        description: 'Step budget in seconds per version'
+        required: false
+        default: '180'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository with history
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install OpenSSL headers and inspect CPU
+        run: |
+          if [ ! -f /usr/include/openssl/bn.h ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
+          fi
+          CPU_MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
+          HAS_IFMA=$(grep -m1 -o 'avx512ifma' /proc/cpuinfo || true)
+          CORES=$(nproc)
+          echo "CPU: $CPU_MODEL | Cores: $CORES | AVX-512 IFMA: ${HAS_IFMA:-no}"
+          echo "### Runner Hardware" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **CPU:** \`$CPU_MODEL\` ($CORES cores)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **AVX-512 IFMA:** \`${HAS_IFMA:-no}\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Compile previous (18d26ce) and current (HEAD) VDF
+        run: |
+          git show 18d26ce:vdf.c > "$RUNNER_TEMP/vdf_prev.c"
+          cp vdf.c "$RUNNER_TEMP/vdf_curr.c"
+          cc -O3 -march=native -flto -fopenmp "$RUNNER_TEMP/vdf_prev.c" -lcrypto -o "$RUNNER_TEMP/vdf_prev"
+          cc -O3 -march=native -flto -fopenmp "$RUNNER_TEMP/vdf_curr.c" -lcrypto -o "$RUNNER_TEMP/vdf_curr"
+
+      - name: Run side-by-side benchmark
+        env:
+          BUDGET: ${{ github.event.inputs.budget_seconds || '180' }}
+        run: |
+          run_bench() {
+            local label="$1"
+            local bin="$2"
+            local dir="$RUNNER_TEMP/bench_$label"
+            mkdir -p "$dir"
+            cp genesis.json state.json "$dir/"
+            pushd "$dir" >/dev/null
+            local t0 t1 elapsed out ver
+            t0=$(date +%s.%N)
+            out=$("$bin" step "$BUDGET")
+            ver=$("$bin" verify)
+            t1=$(date +%s.%N)
+            popd >/dev/null
+            elapsed=$(awk -v a="$t0" -v b="$t1" 'BEGIN { printf "%.2f", b - a }')
+            echo "[$label] $out | Verify: $ver | Wall: ${elapsed}s / ${BUDGET}s"
+            local steps rate sqr proof
+            steps=$(echo "$out" | sed -n 's/.*Steps: \([0-9]*\).*/\1/p')
+            rate=$(echo "$out" | sed -n 's/.*(\([0-9.]*\) M\/s).*/\1/p')
+            sqr=$(echo "$out" | sed -n 's/.*Sqr: \([0-9.]*\)s.*/\1/p')
+            proof=$(echo "$out" | sed -n 's/.*Proof: \([0-9.]*\)s.*/\1/p')
+            echo "| $label | $steps | $rate M/s | ${sqr}s | ${proof}s | ${elapsed}s | $ver |" >> "$RUNNER_TEMP/table.md"
+          }
+
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Benchmark Comparison (Budget: ${BUDGET}s)" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Version | Steps (T_window) | Sqr Rate | Sqr Time | Proof Time | Total Wall | Verify |" >> "$RUNNER_TEMP/table.md"
+          echo "| --- | --- | --- | --- | --- | --- | --- |" >> "$RUNNER_TEMP/table.md"
+
+          run_bench "prev (18d26ce)" "$RUNNER_TEMP/vdf_prev"
+          run_bench "curr (HEAD)" "$RUNNER_TEMP/vdf_curr"
+
+          cat "$RUNNER_TEMP/table.md" >> "$GITHUB_STEP_SUMMARY"

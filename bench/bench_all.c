@@ -1,5 +1,6 @@
 // Comprehensive VDF 2048-bit Modular Squaring & Prover Benchmark
 #define _GNU_SOURCE
+#include <omp.h>
 #include <openssl/bn.h>
 #include <openssl/evp.h>
 #include <sched.h>
@@ -795,6 +796,134 @@ static void ifma_cios_fast(uint64_t a[48], const uint64_t N[48], uint64_t inv52,
     _mm512_store_si512(a + 16, a2); _mm512_store_si512(a + 24, a3);
     _mm512_store_si512(a + 32, a4);
 }
+
+/* 4E. Fixed 2-pass carry + unrolled CIOS_PAIR (no loop branch in carry norm) */
+__attribute__((target("avx512f,avx512ifma,avx512vl")))
+static void ifma_cios_noloop(uint64_t a[48], const uint64_t N[48], uint64_t inv52, uint64_t steps) {
+    __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
+    __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
+    __m512i n4 = _mm512_load_si512(N + 32);
+    __m512i a0 = _mm512_load_si512(a + 0), a1 = _mm512_load_si512(a + 8);
+    __m512i a2 = _mm512_load_si512(a + 16), a3 = _mm512_load_si512(a + 24);
+    __m512i a4 = _mm512_load_si512(a + 32);
+    __m512i vinv = _mm512_set1_epi64((long long)inv52);
+    __m512i vmask52 = _mm512_set1_epi64((long long)MASK52);
+    __m512i zero = _mm512_setzero_si512();
+    __m512i idx0 = zero, idx1 = _mm512_set1_epi64(1);
+    __m512i idx2 = _mm512_set1_epi64(2), idx3 = _mm512_set1_epi64(3);
+    __m512i idx4 = _mm512_set1_epi64(4), idx5 = _mm512_set1_epi64(5);
+    __m512i idx6 = _mm512_set1_epi64(6), idx7 = _mm512_set1_epi64(7);
+
+    for (uint64_t s = 0; s < steps; s++) {
+        __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
+        CIOS_PAIR(a0, idx0, idx1); CIOS_PAIR(a0, idx2, idx3);
+        CIOS_PAIR(a0, idx4, idx5); CIOS_PAIR(a0, idx6, idx7);
+        CIOS_PAIR(a1, idx0, idx1); CIOS_PAIR(a1, idx2, idx3);
+        CIOS_PAIR(a1, idx4, idx5); CIOS_PAIR(a1, idx6, idx7);
+        CIOS_PAIR(a2, idx0, idx1); CIOS_PAIR(a2, idx2, idx3);
+        CIOS_PAIR(a2, idx4, idx5); CIOS_PAIR(a2, idx6, idx7);
+        CIOS_PAIR(a3, idx0, idx1); CIOS_PAIR(a3, idx2, idx3);
+        CIOS_PAIR(a3, idx4, idx5); CIOS_PAIR(a3, idx6, idx7);
+        CIOS_PAIR(a4, idx0, idx1); CIOS_PAIR(a4, idx2, idx3);
+        CIOS_PAIR(a4, idx4, idx5); CIOS_PAIR(a4, idx6, idx7);
+
+        /* Pass 1 */
+        __m512i c0 = _mm512_srli_epi64(t0, 52), c1 = _mm512_srli_epi64(t1, 52);
+        __m512i c2 = _mm512_srli_epi64(t2, 52), c3 = _mm512_srli_epi64(t3, 52);
+        __m512i c4 = _mm512_srli_epi64(t4, 52);
+        t0 = _mm512_and_si512(t0, vmask52); t1 = _mm512_and_si512(t1, vmask52);
+        t2 = _mm512_and_si512(t2, vmask52); t3 = _mm512_and_si512(t3, vmask52);
+        t4 = _mm512_and_si512(t4, vmask52);
+        t4 = _mm512_add_epi64(t4, _mm512_alignr_epi64(c4, c3, 7));
+        t3 = _mm512_add_epi64(t3, _mm512_alignr_epi64(c3, c2, 7));
+        t2 = _mm512_add_epi64(t2, _mm512_alignr_epi64(c2, c1, 7));
+        t1 = _mm512_add_epi64(t1, _mm512_alignr_epi64(c1, c0, 7));
+        t0 = _mm512_add_epi64(t0, _mm512_alignr_epi64(c0, zero, 7));
+        /* Pass 2 */
+        c0 = _mm512_srli_epi64(t0, 52); c1 = _mm512_srli_epi64(t1, 52);
+        c2 = _mm512_srli_epi64(t2, 52); c3 = _mm512_srli_epi64(t3, 52);
+        c4 = _mm512_srli_epi64(t4, 52);
+        t0 = _mm512_and_si512(t0, vmask52); t1 = _mm512_and_si512(t1, vmask52);
+        t2 = _mm512_and_si512(t2, vmask52); t3 = _mm512_and_si512(t3, vmask52);
+        t4 = _mm512_and_si512(t4, vmask52);
+        t4 = _mm512_add_epi64(t4, _mm512_alignr_epi64(c4, c3, 7));
+        t3 = _mm512_add_epi64(t3, _mm512_alignr_epi64(c3, c2, 7));
+        t2 = _mm512_add_epi64(t2, _mm512_alignr_epi64(c2, c1, 7));
+        t1 = _mm512_add_epi64(t1, _mm512_alignr_epi64(c1, c0, 7));
+        t0 = _mm512_add_epi64(t0, _mm512_alignr_epi64(c0, zero, 7));
+
+        a0 = t0; a1 = t1; a2 = t2; a3 = t3; a4 = t4;
+    }
+    _mm512_store_si512(a + 0, a0); _mm512_store_si512(a + 8, a1);
+    _mm512_store_si512(a + 16, a2); _mm512_store_si512(a + 24, a3);
+    _mm512_store_si512(a + 32, a4);
+}
+
+/* 4F. General AVX-512 IFMA 40x52-bit Montgomery Multiplication: r = a * b * R^-1 mod N */
+__attribute__((target("avx512f,avx512ifma,avx512vl")))
+static void ifma_mul_one(uint64_t r[40], const uint64_t a[40], const uint64_t b[40],
+                         const uint64_t N[48], uint64_t inv52) {
+    __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
+    __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
+    __m512i n4 = _mm512_load_si512(N + 32);
+    __m512i b0 = _mm512_loadu_si512(b + 0), b1 = _mm512_loadu_si512(b + 8);
+    __m512i b2 = _mm512_loadu_si512(b + 16), b3 = _mm512_loadu_si512(b + 24);
+    __m512i b4 = _mm512_loadu_si512(b + 32);
+    __m512i vinv = _mm512_set1_epi64((long long)inv52);
+    __m512i vmask52 = _mm512_set1_epi64((long long)MASK52);
+    __m512i zero = _mm512_setzero_si512();
+    __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
+
+    for (int i = 0; i < 40; i++) {
+        __m512i vai = _mm512_set1_epi64((long long)a[i]);
+        t0 = _mm512_madd52lo_epu64(t0, vai, b0);
+        __m512i vm = _mm512_madd52lo_epu64(zero, t0, vinv);
+        t1 = _mm512_madd52lo_epu64(t1, vai, b1);
+        t2 = _mm512_madd52lo_epu64(t2, vai, b2);
+        t3 = _mm512_madd52lo_epu64(t3, vai, b3);
+        t4 = _mm512_madd52lo_epu64(t4, vai, b4);
+        vm = _mm512_permutexvar_epi64(zero, vm);
+        t0 = _mm512_madd52lo_epu64(t0, vm, n0);
+        __m512i vc = _mm512_maskz_srli_epi64(0x01, t0, 52);
+        t1 = _mm512_madd52lo_epu64(t1, vm, n1);
+        t2 = _mm512_madd52lo_epu64(t2, vm, n2);
+        t3 = _mm512_madd52lo_epu64(t3, vm, n3);
+        t4 = _mm512_madd52lo_epu64(t4, vm, n4);
+        t0 = _mm512_alignr_epi64(t1, t0, 1);
+        t0 = _mm512_add_epi64(t0, vc);
+        t1 = _mm512_alignr_epi64(t2, t1, 1);
+        t2 = _mm512_alignr_epi64(t3, t2, 1);
+        t3 = _mm512_alignr_epi64(t4, t3, 1);
+        t4 = _mm512_alignr_epi64(zero, t4, 1);
+        t0 = _mm512_madd52hi_epu64(t0, vai, b0);
+        t1 = _mm512_madd52hi_epu64(t1, vai, b1);
+        t2 = _mm512_madd52hi_epu64(t2, vai, b2);
+        t3 = _mm512_madd52hi_epu64(t3, vai, b3);
+        t4 = _mm512_madd52hi_epu64(t4, vai, b4);
+        t0 = _mm512_madd52hi_epu64(t0, vm, n0);
+        t1 = _mm512_madd52hi_epu64(t1, vm, n1);
+        t2 = _mm512_madd52hi_epu64(t2, vm, n2);
+        t3 = _mm512_madd52hi_epu64(t3, vm, n3);
+        t4 = _mm512_madd52hi_epu64(t4, vm, n4);
+    }
+
+    for (int p = 0; p < 2; p++) {
+        __m512i c0 = _mm512_srli_epi64(t0, 52), c1 = _mm512_srli_epi64(t1, 52);
+        __m512i c2 = _mm512_srli_epi64(t2, 52), c3 = _mm512_srli_epi64(t3, 52);
+        __m512i c4 = _mm512_srli_epi64(t4, 52);
+        t0 = _mm512_and_si512(t0, vmask52); t1 = _mm512_and_si512(t1, vmask52);
+        t2 = _mm512_and_si512(t2, vmask52); t3 = _mm512_and_si512(t3, vmask52);
+        t4 = _mm512_and_si512(t4, vmask52);
+        t4 = _mm512_add_epi64(t4, _mm512_alignr_epi64(c4, c3, 7));
+        t3 = _mm512_add_epi64(t3, _mm512_alignr_epi64(c3, c2, 7));
+        t2 = _mm512_add_epi64(t2, _mm512_alignr_epi64(c2, c1, 7));
+        t1 = _mm512_add_epi64(t1, _mm512_alignr_epi64(c1, c0, 7));
+        t0 = _mm512_add_epi64(t0, _mm512_alignr_epi64(c0, zero, 7));
+    }
+    _mm512_storeu_si512(r + 0, t0); _mm512_storeu_si512(r + 8, t1);
+    _mm512_storeu_si512(r + 16, t2); _mm512_storeu_si512(r + 24, t3);
+    _mm512_storeu_si512(r + 32, t4);
+}
 #endif
 
 int main(int argc, char **argv) {
@@ -995,6 +1124,59 @@ int main(int argc, char **argv) {
                    "ifma_cios_fast", (BENCH_STEPS / dt) / 1e6, dt * 1e9 / BENCH_STEPS);
         } else {
             printf("  %-24s | FAIL\n", "ifma_cios_fast");
+        }
+
+        /* 4E. ifma_cios_noloop */
+        bn_to_r52(X52, bnX52);
+        ifma_cios_noloop(X52, N52, inv52, CHECK_STEPS);
+        r52_to_bn(y, X52);
+        BN_mod_mul(y, y, bnR52inv, N, ctx);
+        if (BN_cmp(y, ref_y) == 0) {
+            ifma_cios_noloop(X52, N52, inv52, 10000);
+            double t0 = now_sec();
+            ifma_cios_noloop(X52, N52, inv52, BENCH_STEPS);
+            double dt = now_sec() - t0;
+            printf("  %-24s | PASS | %.3f M/s | %.1f ns/step\n",
+                   "ifma_cios_noloop", (BENCH_STEPS / dt) / 1e6, dt * 1e9 / BENCH_STEPS);
+        } else {
+            printf("  %-24s | FAIL\n", "ifma_cios_noloop");
+        }
+
+        /* 5. Prover Mul Throughput (4-core OpenMP): OpenSSL BN_MONT vs IFMA_MUL */
+        {
+            uint64_t mul_ops = 500000ULL;
+            double tp0 = now_sec();
+            #pragma omp parallel
+            {
+                BN_CTX *pctx = BN_CTX_new();
+                BIGNUM *ma = BN_dup(x0), *mb = BN_dup(x0);
+                BN_to_montgomery(ma, ma, mont, pctx);
+                BN_to_montgomery(mb, mb, mont, pctx);
+                #pragma omp for schedule(static)
+                for (uint64_t i = 0; i < mul_ops; i++) {
+                    BN_mod_mul_montgomery(ma, ma, mb, mont, pctx);
+                }
+                BN_free(ma); BN_free(mb); BN_CTX_free(pctx);
+            }
+            double dt_bn = now_sec() - tp0;
+
+            uint64_t a52_0[40] __attribute__((aligned(64))) = {0};
+            memcpy(a52_0, X52, sizeof(a52_0));
+            double tp1 = now_sec();
+            #pragma omp parallel
+            {
+                uint64_t ra[40] __attribute__((aligned(64)));
+                uint64_t rb[40] __attribute__((aligned(64)));
+                memcpy(ra, a52_0, sizeof(ra));
+                memcpy(rb, a52_0, sizeof(rb));
+                #pragma omp for schedule(static)
+                for (uint64_t i = 0; i < mul_ops; i++) {
+                    ifma_mul_one(ra, ra, rb, N52, inv52);
+                }
+            }
+            double dt_ifma = now_sec() - tp1;
+            printf("  %-24s | 4-core BN_MONT: %.3f M/s | 4-core IFMA_MUL: %.3f M/s (%.2fx)\n",
+                   "prover_mul_4core", (mul_ops / dt_bn) / 1e6, (mul_ops / dt_ifma) / 1e6, dt_bn / dt_ifma);
         }
 
         BN_free(bnR52); BN_free(bnR52inv); BN_free(bnX52); BN_free(y);

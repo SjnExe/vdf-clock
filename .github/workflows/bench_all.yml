@@ -16,53 +16,47 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install build tools, OpenSSL, GMP, Clang
+      - name: Install build tools and inspect CPU
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libssl-dev libgmp-dev clang llvm libomp-dev
+          sudo apt-get install -y -qq libssl-dev clang llvm libomp-dev
           CPU_MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
           HAS_IFMA=$(grep -m1 -o 'avx512ifma' /proc/cpuinfo || true)
-          HAS_ADX=$(grep -m1 -o 'adx' /proc/cpuinfo || true)
           CORES=$(nproc)
-          echo "CPU: $CPU_MODEL | Cores: $CORES | IFMA: ${HAS_IFMA:-no} | ADX: ${HAS_ADX:-no}"
+          echo "CPU: $CPU_MODEL | Cores: $CORES | IFMA: ${HAS_IFMA:-no}"
           echo "### Runner Hardware" >> "$GITHUB_STEP_SUMMARY"
           echo "- **CPU:** \`$CPU_MODEL\` ($CORES cores)" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **AVX-512 IFMA:** \`${HAS_IFMA:-no}\` | **ADX:** \`${HAS_ADX:-no}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **AVX-512 IFMA:** \`${HAS_IFMA:-no}\`" >> "$GITHUB_STEP_SUMMARY"
           gcc --version | head -n 1
           clang --version | head -n 1
-          rustc --version || echo "rustc not installed"
 
-      - name: Compile and run C benchmark matrix (GCC, Clang, PGO, GMP, IFMA)
+      - name: Compile and run IFMA + EVEX {1to8} + HT-Safe benchmark matrix
         run: |
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "### C / Assembly / GMP / AVX-512 IFMA Matrix" >> "$GITHUB_STEP_SUMMARY"
+          echo "### AVX-512 IFMA Kernel & HT-Safe Concurrency Matrix" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
           # 1. GCC -O3 -march=native -flto
-          gcc -O3 -march=native -flto -fopenmp -DUSE_GMP bench/bench_all.c -lgmp -lcrypto -o "$RUNNER_TEMP/bench_gcc"
+          gcc -O3 -march=native -flto -fopenmp bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_gcc"
           "$RUNNER_TEMP/bench_gcc" "gcc -O3 -march=native -flto" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 2. GCC -O3 -march=native -flto -funroll-loops
-          gcc -O3 -march=native -flto -funroll-loops -fopenmp -DUSE_GMP bench/bench_all.c -lgmp -lcrypto -o "$RUNNER_TEMP/bench_gcc_unroll"
-          "$RUNNER_TEMP/bench_gcc_unroll" "gcc -O3 -march=native -flto -funroll-loops" | tee -a "$GITHUB_STEP_SUMMARY"
-
-          # 3. GCC PGO
+          # 2. GCC PGO
           mkdir -p "$RUNNER_TEMP/pgo_gcc"
-          gcc -O3 -march=native -flto -fopenmp -fprofile-generate="$RUNNER_TEMP/pgo_gcc" -DUSE_GMP bench/bench_all.c -lgmp -lcrypto -o "$RUNNER_TEMP/bench_gcc_pgo_gen"
+          gcc -O3 -march=native -flto -fopenmp -fprofile-generate="$RUNNER_TEMP/pgo_gcc" bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_gcc_pgo_gen"
           "$RUNNER_TEMP/bench_gcc_pgo_gen" "pgo-train" >/dev/null
-          gcc -O3 -march=native -flto -fopenmp -fprofile-use="$RUNNER_TEMP/pgo_gcc" -DUSE_GMP bench/bench_all.c -lgmp -lcrypto -o "$RUNNER_TEMP/bench_gcc_pgo"
+          gcc -O3 -march=native -flto -fopenmp -fprofile-use="$RUNNER_TEMP/pgo_gcc" bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_gcc_pgo"
           "$RUNNER_TEMP/bench_gcc_pgo" "gcc -O3 -march=native -flto (PGO)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 4. Clang -O3 -march=native -flto
-          clang -O3 -march=native -flto -fopenmp -DUSE_GMP bench/bench_all.c -lgmp -lcrypto -o "$RUNNER_TEMP/bench_clang"
+          # 3. Clang -O3 -march=native -flto
+          clang -O3 -march=native -flto -fopenmp bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_clang"
           "$RUNNER_TEMP/bench_clang" "clang -O3 -march=native -flto" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # 5. Clang PGO
+          # 4. Clang PGO
           mkdir -p "$RUNNER_TEMP/pgo_clang"
-          clang -O3 -march=native -flto -fopenmp -fprofile-generate="$RUNNER_TEMP/pgo_clang" -DUSE_GMP bench/bench_all.c -lgmp -lcrypto -o "$RUNNER_TEMP/bench_clang_pgo_gen"
+          clang -O3 -march=native -flto -fopenmp -fprofile-generate="$RUNNER_TEMP/pgo_clang" bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_clang_pgo_gen"
           LLVM_PROFILE_FILE="$RUNNER_TEMP/pgo_clang/default_%m.profraw" "$RUNNER_TEMP/bench_clang_pgo_gen" "pgo-train" >/dev/null
           llvm-profdata merge -output="$RUNNER_TEMP/pgo_clang/default.profdata" "$RUNNER_TEMP/pgo_clang"/*.profraw
-          clang -O3 -march=native -flto -fopenmp -fprofile-use="$RUNNER_TEMP/pgo_clang/default.profdata" -DUSE_GMP bench/bench_all.c -lgmp -lcrypto -o "$RUNNER_TEMP/bench_clang_pgo"
+          clang -O3 -march=native -flto -fopenmp -fprofile-use="$RUNNER_TEMP/pgo_clang/default.profdata" bench/bench_all.c -lcrypto -o "$RUNNER_TEMP/bench_clang_pgo"
           "$RUNNER_TEMP/bench_clang_pgo" "clang -O3 -march=native -flto (PGO)" | tee -a "$GITHUB_STEP_SUMMARY"
 
           echo '```' >> "$GITHUB_STEP_SUMMARY"

@@ -698,6 +698,7 @@ static inline int cmp256(const uint64_t r[4], const uint64_t l[4]) {
     return 0;
 }
 
+#if !defined(__x86_64__)
 static inline void sub256(uint64_t r[4], const uint64_t l[4]) {
     uint64_t bw = 0;
     for (int i = 0; i < 4; i++) {
@@ -706,6 +707,7 @@ static inline void sub256(uint64_t r[4], const uint64_t l[4]) {
         bw = (d >> 127) & 1;
     }
 }
+#endif
 
 static inline void mont_mul256(uint64_t r[4], const uint64_t a[4], const uint64_t b[4],
                                const uint64_t l[4], uint64_t l_inv) {

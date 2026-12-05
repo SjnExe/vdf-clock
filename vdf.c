@@ -250,8 +250,8 @@ static void r52_to_bn(BIGNUM *bn, const uint64_t in[48]) {
     t2 = _mm512_add_epi64(t2, _mm512_alignr_epi64(c2, c1, 7)); \
     t1 = _mm512_add_epi64(t1, _mm512_alignr_epi64(c1, c0, 7)); \
     t0 = _mm512_add_epi64(t0, _mm512_alignr_epi64(c0, zero, 7)); \
-    __m512i or_all = _mm512_or_si512(_mm512_or_si512(t0, t1), \
-                                     _mm512_or_si512(_mm512_or_si512(t2, t3), t4)); \
+    __m512i or012 = _mm512_ternarylogic_epi64(t0, t1, t2, 0xFE); \
+    __m512i or_all = _mm512_ternarylogic_epi64(or012, t3, t4, 0xFE); \
     if (__builtin_expect(_mm512_test_epi64_mask(or_all, vnot52) != 0, 0)) { \
         do { \
             c0 = _mm512_srli_epi64(t0, 52); c1 = _mm512_srli_epi64(t1, 52); \
@@ -265,8 +265,8 @@ static void r52_to_bn(BIGNUM *bn, const uint64_t in[48]) {
             t2 = _mm512_add_epi64(t2, _mm512_alignr_epi64(c2, c1, 7)); \
             t1 = _mm512_add_epi64(t1, _mm512_alignr_epi64(c1, c0, 7)); \
             t0 = _mm512_add_epi64(t0, _mm512_alignr_epi64(c0, zero, 7)); \
-            or_all = _mm512_or_si512(_mm512_or_si512(t0, t1), \
-                                     _mm512_or_si512(_mm512_or_si512(t2, t3), t4)); \
+            or012 = _mm512_ternarylogic_epi64(t0, t1, t2, 0xFE); \
+            or_all = _mm512_ternarylogic_epi64(or012, t3, t4, 0xFE); \
         } while (_mm512_test_epi64_mask(or_all, vnot52)); \
     } \
 } while (0)
@@ -557,8 +557,8 @@ static void ifma_sqr_evex_u40_pipe(uint64_t a[48], const uint64_t N[48], uint64_
 }
 
 __attribute__((target("avx512f,avx512ifma,avx512vl")))
-static void ifma_mul_evex(uint64_t r[40], const uint64_t a[40], const uint64_t b[40],
-                          const uint64_t N[48], uint64_t inv52) {
+static void ifma_mul_mem(uint64_t r[40], const uint64_t a[40], const uint64_t b[40],
+                         const uint64_t N[48], uint64_t inv52) {
     __m512i n0 = _mm512_load_si512(N + 0), n1 = _mm512_load_si512(N + 8);
     __m512i n2 = _mm512_load_si512(N + 16), n3 = _mm512_load_si512(N + 24);
     __m512i n4 = _mm512_load_si512(N + 32);
@@ -571,50 +571,37 @@ static void ifma_mul_evex(uint64_t r[40], const uint64_t a[40], const uint64_t b
     __m512i zero = _mm512_setzero_si512();
     __m512i t0 = zero, t1 = zero, t2 = zero, t3 = zero, t4 = zero;
 
-    for (int i = 0; i < 40; i += 8) {
-        const uint64_t *ap = &a[i];
-        #define MUL_STEP(disp) do { \
-            __asm__ ( \
-                "vpmadd52luq " #disp "(%[ap])%{1to8%}, %[b0], %[t0]\n\t" \
-                "vpmadd52luq " #disp "(%[ap])%{1to8%}, %[b1], %[t1]\n\t" \
-                "vpmadd52luq " #disp "(%[ap])%{1to8%}, %[b2], %[t2]\n\t" \
-                "vpmadd52luq " #disp "(%[ap])%{1to8%}, %[b3], %[t3]\n\t" \
-                "vpmadd52luq " #disp "(%[ap])%{1to8%}, %[b4], %[t4]\n\t" \
-                : [t0] "+v"(t0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4) \
-                : [ap] "r"(ap), "m"(*(const uint64_t (*)[8])ap), [b0] "v"(b0), [b1] "v"(b1), [b2] "v"(b2), [b3] "v"(b3), [b4] "v"(b4) \
-            ); \
-            __m512i vm = _mm512_madd52lo_epu64(zero, t0, vinv); \
-            vm = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vm)); \
-            t0 = _mm512_madd52lo_epu64(t0, vm, n0); \
-            __m512i vc = _mm512_maskz_srli_epi64(0x01, t0, 52); \
-            t1 = _mm512_madd52lo_epu64(t1, vm, n1); \
-            t2 = _mm512_madd52lo_epu64(t2, vm, n2); \
-            t3 = _mm512_madd52lo_epu64(t3, vm, n3); \
-            t4 = _mm512_madd52lo_epu64(t4, vm, n4); \
-            __m512i s0 = _mm512_alignr_epi64(t1, t0, 1); \
-            t1 = _mm512_alignr_epi64(t2, t1, 1); \
-            t2 = _mm512_alignr_epi64(t3, t2, 1); \
-            t3 = _mm512_alignr_epi64(t4, t3, 1); \
-            t4 = _mm512_alignr_epi64(zero, t4, 1); \
-            __asm__ ( \
-                "vpmadd52huq " #disp "(%[ap])%{1to8%}, %[b0], %[s0]\n\t" \
-                "vpmadd52huq " #disp "(%[ap])%{1to8%}, %[b1], %[t1]\n\t" \
-                "vpmadd52huq " #disp "(%[ap])%{1to8%}, %[b2], %[t2]\n\t" \
-                "vpmadd52huq " #disp "(%[ap])%{1to8%}, %[b3], %[t3]\n\t" \
-                "vpmadd52huq " #disp "(%[ap])%{1to8%}, %[b4], %[t4]\n\t" \
-                : [s0] "+v"(s0), [t1] "+v"(t1), [t2] "+v"(t2), [t3] "+v"(t3), [t4] "+v"(t4) \
-                : [ap] "r"(ap), "m"(*(const uint64_t (*)[8])ap), [b0] "v"(b0), [b1] "v"(b1), [b2] "v"(b2), [b3] "v"(b3), [b4] "v"(b4) \
-            ); \
-            s0 = _mm512_madd52hi_epu64(s0, vm, n0); \
-            t1 = _mm512_madd52hi_epu64(t1, vm, n1); \
-            t2 = _mm512_madd52hi_epu64(t2, vm, n2); \
-            t3 = _mm512_madd52hi_epu64(t3, vm, n3); \
-            t4 = _mm512_madd52hi_epu64(t4, vm, n4); \
-            t0 = _mm512_add_epi64(s0, vc); \
-        } while (0)
-        MUL_STEP(0); MUL_STEP(8); MUL_STEP(16); MUL_STEP(24);
-        MUL_STEP(32); MUL_STEP(40); MUL_STEP(48); MUL_STEP(56);
-        #undef MUL_STEP
+    for (int i = 0; i < 40; i++) {
+        __m512i vai = _mm512_set1_epi64((long long)a[i]);
+        t0 = _mm512_madd52lo_epu64(t0, vai, b0);
+        __m512i vm = _mm512_madd52lo_epu64(zero, t0, vinv);
+        t1 = _mm512_madd52lo_epu64(t1, vai, b1);
+        t2 = _mm512_madd52lo_epu64(t2, vai, b2);
+        t3 = _mm512_madd52lo_epu64(t3, vai, b3);
+        t4 = _mm512_madd52lo_epu64(t4, vai, b4);
+        vm = _mm512_broadcastq_epi64(_mm512_castsi512_si128(vm));
+        t0 = _mm512_madd52lo_epu64(t0, vm, n0);
+        __m512i vc = _mm512_maskz_srli_epi64(0x01, t0, 52);
+        t1 = _mm512_madd52lo_epu64(t1, vm, n1);
+        t2 = _mm512_madd52lo_epu64(t2, vm, n2);
+        t3 = _mm512_madd52lo_epu64(t3, vm, n3);
+        t4 = _mm512_madd52lo_epu64(t4, vm, n4);
+        __m512i s0 = _mm512_alignr_epi64(t1, t0, 1);
+        t1 = _mm512_alignr_epi64(t2, t1, 1);
+        t2 = _mm512_alignr_epi64(t3, t2, 1);
+        t3 = _mm512_alignr_epi64(t4, t3, 1);
+        t4 = _mm512_alignr_epi64(zero, t4, 1);
+        s0 = _mm512_madd52hi_epu64(s0, vai, b0);
+        s0 = _mm512_madd52hi_epu64(s0, vm, n0);
+        t1 = _mm512_madd52hi_epu64(t1, vai, b1);
+        t2 = _mm512_madd52hi_epu64(t2, vai, b2);
+        t3 = _mm512_madd52hi_epu64(t3, vai, b3);
+        t4 = _mm512_madd52hi_epu64(t4, vai, b4);
+        t1 = _mm512_madd52hi_epu64(t1, vm, n1);
+        t2 = _mm512_madd52hi_epu64(t2, vm, n2);
+        t3 = _mm512_madd52hi_epu64(t3, vm, n3);
+        t4 = _mm512_madd52hi_epu64(t4, vm, n4);
+        t0 = _mm512_add_epi64(s0, vc);
     }
     CARRY_NORM_FAST();
     _mm512_storeu_si512(r + 0, t0); _mm512_storeu_si512(r + 8, t1);
@@ -860,7 +847,31 @@ static void *prover_worker(void *arg) {
         while ((d = atomic_fetch_add_explicit(&S->next_d, 1, memory_order_relaxed)) < S->D) {
             memset(used, 0, S->num_buckets);
             uint32_t win_bits = (d == 0) ? S->w0 : S->w;
-            for (uint64_t k = 0; k < S->M; k++) {
+            uint64_t k = 0;
+            for (; k + 8 <= S->M; k += 8) {
+                uint32_t u[8];
+                for (int j = 0; j < 8; j++) {
+                    uint64_t r_u64[4];
+                    mont_mul256(r_u64, S->rem_base[k + j], S->pow2_mont[d], S->l_u64, S->l_inv);
+                    u[j] = next_bucket_w(r_u64, S->l_u64, win_bits);
+                    if (u[j] > 0) {
+                        __builtin_prefetch(&used[u[j]], 1, 1);
+                        __builtin_prefetch(buckets[u[j]], 1, 1);
+                    }
+                }
+                for (int j = 0; j < 8; j++) {
+                    uint32_t uj = u[j];
+                    if (uj > 0) {
+                        if (!used[uj]) {
+                            memcpy(buckets[uj], S->C52[k + j], 40 * sizeof(uint64_t));
+                            used[uj] = 1;
+                        } else {
+                            ifma_mul_mem(buckets[uj], S->C52[k + j], buckets[uj], S->N52, S->inv52);
+                        }
+                    }
+                }
+            }
+            for (; k < S->M; k++) {
                 uint64_t r_u64[4];
                 mont_mul256(r_u64, S->rem_base[k], S->pow2_mont[d], S->l_u64, S->l_inv);
                 uint32_t u = next_bucket_w(r_u64, S->l_u64, win_bits);
@@ -869,7 +880,7 @@ static void *prover_worker(void *arg) {
                         memcpy(buckets[u], S->C52[k], 40 * sizeof(uint64_t));
                         used[u] = 1;
                     } else {
-                        ifma_mul_evex(buckets[u], buckets[u], S->C52[k], S->N52, S->inv52);
+                        ifma_mul_mem(buckets[u], S->C52[k], buckets[u], S->N52, S->inv52);
                     }
                 }
             }
@@ -884,11 +895,11 @@ static void *prover_worker(void *arg) {
                         memcpy(running, buckets[v], 40 * sizeof(uint64_t));
                         has_run = 1;
                     } else {
-                        ifma_mul_evex(running, running, buckets[v], S->N52, S->inv52);
+                        ifma_mul_mem(running, buckets[v], running, S->N52, S->inv52);
                     }
                 }
                 if (has_run) {
-                    ifma_mul_evex(dsum, dsum, running, S->N52, S->inv52);
+                    ifma_mul_mem(dsum, running, dsum, S->N52, S->inv52);
                 }
             }
             memcpy(S->D_acc52[d], dsum, 40 * sizeof(uint64_t));
@@ -999,8 +1010,8 @@ static void generate_proof_pippenger(BIGNUM *pi_out, const BIGNUM *N, BN_MONT_CT
         uint64_t pi52[48] __attribute__((aligned(64))) = {0};
         memcpy(pi52, S.D_acc52[0], 40 * sizeof(uint64_t));
         for (uint32_t d = 1; d < D; d++) {
-            for (uint32_t s = 0; s < w; s++) ifma_mul_evex(pi52, pi52, pi52, N52, inv52);
-            ifma_mul_evex(pi52, pi52, S.D_acc52[d], N52, inv52);
+            for (uint32_t s = 0; s < w; s++) ifma_mul_mem(pi52, pi52, pi52, N52, inv52);
+            ifma_mul_mem(pi52, pi52, S.D_acc52[d], N52, inv52);
         }
         r52_to_bn(pi_out, pi52);
         BN_mod_mul(pi_out, pi_out, bnR52inv, N, ctx);
@@ -1049,7 +1060,7 @@ static void *cal_ifma_worker(void *arg) {
     while (now_sec() < C->stop_sec) {
         for (int i = 0; i < 512; i++) {
             uint32_t u = next_bucket_w(r, l, 14) & (nb - 1);
-            ifma_mul_evex(bkts[u], bkts[u], bkts[(idx++) & (nb - 1)], C->N52, C->inv52);
+            ifma_mul_mem(bkts[u], bkts[(idx++) & (nb - 1)], bkts[u], C->N52, C->inv52);
         }
         local += 512;
     }
@@ -1124,7 +1135,6 @@ static void cmd_bench(void) {
 
 static void cmd_step(double budget_seconds, const char *req_kernel) {
     double job_t0 = now_sec();
-    mlockall(MCL_CURRENT | MCL_FUTURE);
 
     char sN[MOD_HEX + 1], sx_prev[MOD_HEX + 1], sT[64];
     if (!read_json_field("genesis.json", "N", sN, sizeof(sN)) ||

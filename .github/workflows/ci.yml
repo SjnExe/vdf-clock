@@ -25,7 +25,7 @@ jobs:
           if [ ! -f /usr/include/openssl/bn.h ]; then
             sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
           fi
-          gcc -O3 -Wall -Wextra -Werror -march=native -flto -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
+          gcc -O3 -Wall -Wextra -Werror -march=native -flto -falign-functions=64 -falign-loops=64 -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_gcc"
           clang -O3 -Wall -Wextra -Werror -march=native -flto -pthread vdf.c -lcrypto -o "$RUNNER_TEMP/vdf_clang"
 
       - name: Verify existing chain state

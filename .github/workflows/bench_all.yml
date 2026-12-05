@@ -45,20 +45,9 @@ jobs:
           echo "=== 2. Baseline (No OS Isolation) — GCC ===" | tee -a "$GITHUB_STEP_SUMMARY"
           "$RUNNER_TEMP/bench_sys_gcc" sqr | tee -a "$GITHUB_STEP_SUMMARY"
 
-          # Find CPUs NOT sharing Core 0 with cpu0 (e.g. "2,3" or "1,2,3")
+          # Find CPUs NOT sharing Core 0 with cpu0 (e.g. "2 3" or "1 2 3")
           SIB=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list || echo "0")
-          OTHER_CPUS=$(python3 -c '
-import sys, os
-sib = set()
-for part in sys.argv[1].replace(",", " ").split():
-    if "-" in part:
-        a, b = map(int, part.split("-"))
-        sib.update(range(a, b + 1))
-    elif part.isdigit():
-        sib.add(int(part))
-others = [str(c) for c in range(os.cpu_count() or 4) if c not in sib]
-print(" ".join(others) if others else "1")
-' "$SIB")
+          OTHER_CPUS=$(python3 -c "import sys,os; sib=set(); [sib.update(range(int(p.split('-')[0]),int(p.split('-')[1])+1) if '-' in p else [int(p)]) for p in sys.argv[1].replace(',',' ').split() if p]; print(' '.join(str(c) for c in range(os.cpu_count() or 4) if c not in sib) or '1')" "$SIB")
           echo "Moving user.slice & system.slice off Core 0 (siblings: $SIB) onto CPUs: $OTHER_CPUS" | tee -a "$GITHUB_STEP_SUMMARY"
           sudo systemctl stop snapd.service irqbalance.service containerd.service docker.service 2>/dev/null || true
           sudo systemctl set-property --runtime user.slice AllowedCPUs="$OTHER_CPUS" 2>/dev/null || true

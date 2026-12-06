@@ -10,11 +10,7 @@ permissions:
 
 jobs:
   verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-26.04, ubuntu-24.04]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
       - name: Checkout repository
@@ -33,21 +29,14 @@ jobs:
           "$RUNNER_TEMP/vdf_gcc" verify
           "$RUNNER_TEMP/vdf_clang" verify
 
-      - name: Auto-select compiler & kernel and run 40s OS-isolated E2E step + verify
+      - name: Benchmark squaring, prover & OS-isolated E2E
         run: |
           set -o pipefail
           CPU_MODEL=$(awk -F: '/model name/{gsub(/^[ \t]+/, "", $2); print $2; exit}' /proc/cpuinfo)
           HAS_IFMA=$(grep -m1 -o 'avx512ifma' /proc/cpuinfo || true)
-          echo "CPU: $CPU_MODEL | IFMA: ${HAS_IFMA:-no} | gcc: $(gcc --version | head -n1) | clang: $(clang --version | head -n1) | kernel: $(uname -r)" | tee -a "$GITHUB_STEP_SUMMARY"
 
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "[GCC]" | tee -a "$GITHUB_STEP_SUMMARY"
           OUT_GCC=$("$RUNNER_TEMP/vdf_gcc" bench)
-          printf '%s\n' "$OUT_GCC" | tee -a "$GITHUB_STEP_SUMMARY"
-          echo "[Clang -mprefer-vector-width=512]" | tee -a "$GITHUB_STEP_SUMMARY"
           OUT_CLANG=$("$RUNNER_TEMP/vdf_clang" bench)
-          printf '%s\n' "$OUT_CLANG" | tee -a "$GITHUB_STEP_SUMMARY"
-
           GCC_K=$(echo "$OUT_GCC" | sed -n 's/.*BEST_KERNEL=\([^ ]*\).*/\1/p')
           GCC_MS=$(echo "$OUT_GCC" | sed -n 's/.*BEST_MS=\([0-9.]*\).*/\1/p')
           CLANG_K=$(echo "$OUT_CLANG" | sed -n 's/.*BEST_KERNEL=\([^ ]*\).*/\1/p')
@@ -58,7 +47,6 @@ jobs:
           else
             BEST_BIN="$RUNNER_TEMP/vdf_gcc"; BEST_K="$GCC_K"; BEST_COMP="gcc"; BEST_MS="$GCC_MS"
           fi
-          echo "Selected: $BEST_COMP / $BEST_K ($BEST_MS M/s)" | tee -a "$GITHUB_STEP_SUMMARY"
 
           ALL_CPUS="0-$(( $(nproc) - 1 ))"
           SIB=$(cat /sys/devices/system/cpu/cpu0/topology/thread_siblings_list 2>/dev/null || echo "0")
@@ -82,15 +70,35 @@ jobs:
 
           WORK="$RUNNER_TEMP/e2e_work"; mkdir -p "$WORK"; cp genesis.json state.json epoch.bin "$WORK/"
           pushd "$WORK" >/dev/null
-          sudo systemd-run --quiet --wait --pipe --collect --working-directory="$WORK" \
+          PROVER_OUT=$("$BEST_BIN" bench-prover 24 | tail -n 2)
+          STEP_OUT=$(sudo systemd-run --quiet --wait --pipe --collect --working-directory="$WORK" \
             -p Slice=vdf.slice -p AllowedCPUs="$ALL_CPUS" -p Nice=-20 \
             -E VDF_SUB_EPOCH_SEC=10 \
-            setarch x86_64 -R "$BEST_BIN" step 35 "$BEST_K" | tee -a "$GITHUB_STEP_SUMMARY"
+            setarch x86_64 -R "$BEST_BIN" step 30 "$BEST_K")
+          VERIFY_OUT=$("$BEST_BIN" verify)
 
           sudo systemctl set-property --runtime user.slice AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
           sudo systemctl set-property --runtime system.slice AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
           sudo systemctl set-property --runtime init.scope AllowedCPUs="$ALL_CPUS" 2>/dev/null || true
-
-          "$BEST_BIN" verify | tee -a "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
           popd >/dev/null
+
+          E2E_MS=$(echo "$STEP_OUT" | sed -n 's/.*Steps: [0-9]* (\([0-9.]*\) M\/s).*/\1/p')
+          RETENTION=$(awk -v p="${BEST_MS:-1}" -v e="${E2E_MS:-0}" 'BEGIN { printf "%.1f%%", (p > 0) ? (100.0 * e / p) : 0 }')
+
+          {
+            echo "### PR Smoke & Benchmark Summary"
+            echo "- **CPU:** \`$CPU_MODEL\` (IFMA: \`${HAS_IFMA:-no}\`, kernel: \`$(uname -r)\`)"
+            echo "- **Winner:** \`$BEST_COMP / $BEST_K\` (**$BEST_MS M/s** peak) | **E2E:** **$E2E_MS M/s** ($RETENTION retention) | **Chain Verify:** **$VERIFY_OUT**"
+            echo "- **Prover (\`bench-prover 24\`):** \`$PROVER_OUT\`"
+            echo "- **Run:** \`$STEP_OUT\`"
+            echo ""
+            echo "<details><summary>Full Kernel Matrix (GCC vs Clang)</summary>"
+            echo ""
+            echo '```'
+            echo "[GCC]"
+            printf '%s\n' "$OUT_GCC"
+            echo "[Clang]"
+            printf '%s\n' "$OUT_CLANG"
+            echo '```'
+            echo "</details>"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

@@ -22,8 +22,13 @@ jobs:
   advance:
     runs-on: ubuntu-26.04
     timeout-minutes: 358
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        slot: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
     steps:
-      - name: Inspect CPU and silicon tier
+      - name: Inspect CPU and early-exit slow tier if winner exists
         id: silicon
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -38,28 +43,20 @@ jobs:
           echo "tag=$CPU_TAG" >> "$GITHUB_OUTPUT"
           echo "model=$CPU_MODEL" >> "$GITHUB_OUTPUT"
           echo "has_ifma=${HAS_IFMA:-no}" >> "$GITHUB_OUTPUT"
-          echo "CPU: $CPU_MODEL | OS: $OS_VER | AVX-512 IFMA: ${HAS_IFMA:-no} | Attempt: $ATTEMPT"
-          if [ -z "$HAS_IFMA" ] && [ "$ATTEMPT" -lt 4 ]; then
-            NEXT_ATTEMPT=$((ATTEMPT + 1))
-            echo "Non-IFMA runner detected; re-triggering attempt $NEXT_ATTEMPT..."
-            if gh workflow run vdf.yml -R "${{ github.repository }}" -f attempt="$NEXT_ATTEMPT"; then
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-            else
-              echo "Re-trigger failed; continuing on current runner."
-              echo "skip=false" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "Slot ${{ matrix.slot }} | CPU: $CPU_MODEL | OS: $OS_VER | IFMA: ${HAS_IFMA:-no} | Attempt: $ATTEMPT"
 
-      - name: Prune completed workflow history
-        if: always()
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api "repos/${{ github.repository }}/actions/runs?per_page=50" \
-            --jq ".workflow_runs[] | select(.id != ${{ github.run_id }} and .status == \"completed\") | .id" | \
-            xargs -r -n1 -I{} gh api -X DELETE "repos/${{ github.repository }}/actions/runs/{}" || true
+          if [ -z "$HAS_IFMA" ]; then
+            LOCK_REF="refs/tags/vdf-lock-${{ github.run_id }}"
+            for _ in 1 2 3 4 5 6; do
+              sleep 4
+              if git ls-remote --tags "https://github.com/${{ github.repository }}.git" "$LOCK_REF" 2>/dev/null | grep -q "vdf-lock"; then
+                echo "Fast IFMA winner already claimed lock; exiting non-IFMA slot."
+                echo "skip=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
 
       - if: steps.silicon.outputs.skip != 'true'
         uses: actions/checkout@v7
@@ -73,16 +70,6 @@ jobs:
             ${{ runner.temp }}/vdf_gcc
             ${{ runner.temp }}/vdf_clang
           key: vdf-bins-v2-${{ runner.os }}-${{ steps.silicon.outputs.tag }}-${{ hashFiles('vdf.c', 'ifma_asm.S') }}
-
-      - name: Clean unused/stale GitHub Actions caches
-        if: always() && steps.silicon.outputs.skip != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ACTIVE_HASH: ${{ hashFiles('vdf.c', 'ifma_asm.S') }}
-        run: |
-          gh cache list --repo "${{ github.repository }}" --limit 50 --json id,key \
-            --jq ".[] | select(((.key | startswith(\"vdf-bins-v2-\")) and (.key | contains(\"$ACTIVE_HASH\"))) | not) | .id" | \
-            xargs -r -n1 -I{} gh cache delete {} --repo "${{ github.repository }}" || true
 
       - name: Compile dual GCC & Clang VDF engines (if cache miss)
         if: steps.silicon.outputs.skip != 'true' && steps.cache_bins.outputs.cache-hit != 'true'
@@ -100,21 +87,16 @@ jobs:
             "$RUNNER_TEMP/vdf_gcc" init "${{ github.repository }}:vdf-genesis-v1"
           fi
 
-      - name: Auto-select fastest compiler & kernel (re-roll slow silicon on attempt < 3)
+      - name: Bench kernels and race tiered atomic run lock
         id: select
         if: steps.silicon.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ATTEMPT: ${{ github.event.inputs.attempt || '1' }}
         run: |
-          echo "### Auto-Tune on \`${{ steps.silicon.outputs.model }}\`" | tee -a "$GITHUB_STEP_SUMMARY"
           chmod +x "$RUNNER_TEMP/vdf_gcc" "$RUNNER_TEMP/vdf_clang"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "[GCC]" | tee -a "$GITHUB_STEP_SUMMARY"
-          OUT_GCC=$("$RUNNER_TEMP/vdf_gcc" bench | tee -a "$GITHUB_STEP_SUMMARY")
-          echo "[Clang]" | tee -a "$GITHUB_STEP_SUMMARY"
-          OUT_CLANG=$("$RUNNER_TEMP/vdf_clang" bench | tee -a "$GITHUB_STEP_SUMMARY")
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          OUT_GCC=$("$RUNNER_TEMP/vdf_gcc" bench)
+          OUT_CLANG=$("$RUNNER_TEMP/vdf_clang" bench)
 
           GCC_K=$(echo "$OUT_GCC" | sed -n 's/.*BEST_KERNEL=\([^ ]*\).*/\1/p')
           GCC_MS=$(echo "$OUT_GCC" | sed -n 's/.*BEST_MS=\([0-9.]*\).*/\1/p')
@@ -134,29 +116,97 @@ jobs:
             BEST_MS="$GCC_MS"
           fi
 
-          echo "Selected: $BEST_COMP / $BEST_K ($BEST_MS M/s)" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "bin=$BEST_BIN" >> "$GITHUB_OUTPUT"
           echo "kernel=$BEST_K" >> "$GITHUB_OUTPUT"
           echo "rate=$BEST_MS" >> "$GITHUB_OUTPUT"
 
-          # DP optimal-stopping equilibrium for pipe14_u40 (K_max=4, gap c=45s, T=21350s; eq ~4.72-5.15 M/s):
-          # Attempt 1-2 hunt Zen 5 (>= 4.50 M/s; 9V45 hits ~6.05), Attempt 3 accepts Zen 4 / Granite Rapids (>= 3.60 M/s; 6975P hits ~3.95), Attempt 4 proceeds
-          IS_SLOW=$(awk -v r="${BEST_MS:-0}" -v a="${ATTEMPT:-1}" 'BEGIN { print ((a <= 2 && r < 4.50) || (a == 3 && r < 3.60)) ? 1 : 0 }')
-          if [ "$IS_SLOW" -eq 1 ] && [ "$ATTEMPT" -lt 4 ]; then
+          LOCK_REF="refs/tags/vdf-lock-${{ github.run_id }}"
+          TIER=$(awk -v r="${BEST_MS:-0}" 'BEGIN { if (r >= 4.50) print 1; else if (r >= 3.60) print 2; else print 3 }')
+          if [ "$TIER" -eq 2 ]; then
+            for _ in 1 2 3 4 5; do
+              sleep 3
+              if git ls-remote --tags origin "$LOCK_REF" 2>/dev/null | grep -q "vdf-lock"; then
+                echo "Tier 1 winner already claimed lock; exiting."
+                echo "won=false" >> "$GITHUB_OUTPUT"
+                echo "reroll=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+          elif [ "$TIER" -eq 3 ]; then
+            for _ in 1 2 3 4; do
+              sleep 3
+              if git ls-remote --tags origin "$LOCK_REF" 2>/dev/null | grep -q "vdf-lock"; then
+                echo "Faster winner already claimed lock; exiting."
+                echo "won=false" >> "$GITHUB_OUTPUT"
+                echo "reroll=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            done
+          fi
+
+          WON=false
+          for _ in 1 2; do
+            if gh api -X POST "repos/${{ github.repository }}/git/refs" \
+                -f ref="$LOCK_REF" -f sha="${{ github.sha }}" >/dev/null 2>&1; then
+              WON=true
+              break
+            fi
+            if git ls-remote --tags origin "$LOCK_REF" 2>/dev/null | grep -q "vdf-lock"; then
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$WON" != "true" ]; then
+            echo "Lost atomic lock race; exiting slot."
+            echo "won=false" >> "$GITHUB_OUTPUT"
+            echo "reroll=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "won=true" >> "$GITHUB_OUTPUT"
+          echo "### Winner Slot ${{ matrix.slot }} on \`${{ steps.silicon.outputs.model }}\` (Tier $TIER)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Selected: $BEST_COMP / $BEST_K ($BEST_MS M/s)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "[GCC]" >> "$GITHUB_STEP_SUMMARY"
+          echo "$OUT_GCC" >> "$GITHUB_STEP_SUMMARY"
+          echo "[Clang]" >> "$GITHUB_STEP_SUMMARY"
+          echo "$OUT_CLANG" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$TIER" -eq 3 ] && [ "$ATTEMPT" -lt 3 ]; then
             NEXT_ATTEMPT=$((ATTEMPT + 1))
-            echo "Sub-optimal silicon (${BEST_MS} M/s on attempt $ATTEMPT); re-triggering attempt $NEXT_ATTEMPT..."
+            echo "All 12 slots rolled slow silicon (${BEST_MS} M/s on attempt $ATTEMPT); re-triggering attempt $NEXT_ATTEMPT..."
             if gh workflow run vdf.yml -R "${{ github.repository }}" -f attempt="$NEXT_ATTEMPT"; then
               echo "reroll=true" >> "$GITHUB_OUTPUT"
             else
-              echo "Re-trigger failed; continuing on current runner."
               echo "reroll=false" >> "$GITHUB_OUTPUT"
             fi
           else
             echo "reroll=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Clean unused/stale GitHub Actions caches
+        if: steps.select.outputs.won == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTIVE_HASH: ${{ hashFiles('vdf.c', 'ifma_asm.S') }}
+        run: |
+          gh cache list --repo "${{ github.repository }}" --limit 50 --json id,key \
+            --jq ".[] | select(((.key | startswith(\"vdf-bins-v2-\")) and (.key | contains(\"$ACTIVE_HASH\"))) | not) | .id" | \
+            xargs -r -n1 -I{} gh cache delete {} --repo "${{ github.repository }}" || true
+
+      - name: Prune old workflow history (keep latest 5)
+        if: steps.select.outputs.won == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/actions/runs?per_page=50" \
+            --jq "[.workflow_runs[] | select(.id != ${{ github.run_id }} and .status == \"completed\")][5:] | .[].id" | \
+            xargs -r -n1 -I{} gh api -X DELETE "repos/${{ github.repository }}/actions/runs/{}" || true
+
       - name: Advance VDF (Core-0 isolated, dynamic 5h56m budget) and verify proof
-        if: steps.silicon.outputs.skip != 'true' && steps.select.outputs.reroll != 'true'
+        if: steps.select.outputs.won == 'true' && steps.select.outputs.reroll != 'true'
         run: |
           set -o pipefail
           BEST_BIN="${{ steps.select.outputs.bin }}"
@@ -207,7 +257,7 @@ jobs:
           "$BEST_BIN" verify | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Commit state and epoch record
-        if: steps.silicon.outputs.skip != 'true' && steps.select.outputs.reroll != 'true'
+        if: steps.select.outputs.won == 'true' && steps.select.outputs.reroll != 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -226,11 +276,21 @@ jobs:
             done
           fi
 
-      - name: Chain next 6h run
-        if: always() && steps.silicon.outputs.skip != 'true' && steps.select.outputs.reroll != 'true'
+      - name: Release atomic run lock
+        if: always() && steps.select.outputs.won == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/vdf-lock-${{ github.run_id }}" >/dev/null 2>&1 || true
+
+      - name: Chain next 6h run
+        if: always() && steps.select.outputs.won == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ steps.select.outputs.reroll }}" = "true" ]; then
+            exit 0
+          fi
           for i in 1 2 3; do
             if gh workflow run vdf.yml -R "${{ github.repository }}" -f attempt=1; then
               exit 0
